@@ -9,7 +9,7 @@ set -uo pipefail
 
 # --- Metadata & URLs ---
 readonly SCRIPT_NAME="quanteq"
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.0.1"
 readonly UPDATE_URL="https://qte.catfeth.link"
 readonly FALLBACK_URL="https://raw.githubusercontent.com/CatFeth/qte/main/quanteq"
 readonly WARP_INSTALL_URL="https://raw.githubusercontent.com/distillium/warp-native/main/install.sh"
@@ -38,9 +38,10 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 
-# --- Runtime defaults (overridden by config.env and CLI flags) ---
+# --- Runtime defaults (overridden by config.env, UFW auto-detect, and CLI flags) ---
 PANEL_IP=""
 REMNANODE_PORT="2222"
+PORT_EXPLICIT=false
 SSH_PORT=""
 CLOSE_UDP_443=true
 COMPOSE_SRC=""
@@ -128,6 +129,20 @@ pause_prompt() {
         printf '\n'
         read -rp " ${C_DIM}Press Enter to continue...${C_RESET}" </dev/tty || true
     fi
+}
+
+# Print 2-column dashboard row with exact visible-width padding (ANSI-safe)
+print_status_row() {
+    local l_label="$1" l_color="$2" l_text="$3"
+    local r_label="$4" r_val="$5"
+    local col_width=23
+    local pad=$(( col_width - ${#l_text} ))
+    (( pad < 2 )) && pad=2
+
+    printf '  %-5s : %s%s%s%*s%-4s : %b\n' \
+        "$l_label" "$l_color" "$l_text" "$C_RESET" \
+        "$pad" "" \
+        "$r_label" "$r_val"
 }
 
 # run_with_spinner <fatal|warn> <label> <command...>
@@ -253,6 +268,7 @@ parse_args() {
                     exit 1
                 fi
                 REMNANODE_PORT="$2"
+                PORT_EXPLICIT=true
                 has_setup_flags=true
                 shift 2
                 ;;
@@ -322,7 +338,6 @@ ensure_installed() {
     fi
 
     if [[ -n "$self_real" && -f "$self_real" ]]; then
-        # Running from a regular file (local path or /usr/local/bin/quanteq)
         if [[ "$self_real" != "$target_real" ]]; then
             install -m 755 "$self_real" "$SCRIPT_PATH"
             ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
@@ -362,7 +377,7 @@ load_config() {
         val="${val#\"}"
         case "$key" in
             PANEL_IP)       [[ -z "$PANEL_IP" ]] && PANEL_IP="$val" ;;
-            REMNANODE_PORT) [[ "$REMNANODE_PORT" == "2222" && -n "$val" ]] && REMNANODE_PORT="$val" ;;
+            REMNANODE_PORT) [[ "$PORT_EXPLICIT" == false && -n "$val" ]] && REMNANODE_PORT="$val" ;;
             SSH_PORT)       [[ -z "$SSH_PORT" ]] && SSH_PORT="$val" ;;
             CLOSE_UDP_443)  [[ "$val" == "true" || "$val" == "false" ]] && CLOSE_UDP_443="$val" ;;
         esac
@@ -447,6 +462,70 @@ detect_ssh_port() {
         printf '%s' "$port"
     else
         printf '22'
+    fi
+}
+
+detect_node_port_from_compose() {
+    local compose="${REMNANODE_DIR}/docker-compose.yml"
+    [[ -f "$compose" ]] || return 0
+    local port=""
+    port=$(awk -F'[:=]' '
+        /^[[:space:]]*-?[[:space:]]*(APP_PORT|NODE_PORT)[[:space:]]*[:=]/ {
+            val = $2
+            gsub(/[^0-9]/, "", val)
+            if (val != "") { print val; exit }
+        }' "$compose" 2>/dev/null || true)
+    if [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )); then
+        printf '%s' "$port"
+    fi
+}
+
+detect_panel_ip_from_ufw() {
+    command -v ufw &>/dev/null || return 0
+    local ip=""
+
+    # Active UFW output: "2222/tcp   ALLOW   5.23.x.x" or "2222/tcp (v6) ALLOW 2001:db8::1"
+    ip=$(ufw status 2>/dev/null | awk -v port="${REMNANODE_PORT}/tcp" '
+        $1 == port {
+            for (i = 2; i <= NF; i++) {
+                if ($i == "ALLOW" || $i == "IN" || $i == "OUT" || $i == "(v6)") continue
+                if ($i ~ /^#/) break
+                if ($i != "Anywhere") {
+                    print $i
+                    exit
+                }
+            }
+        }')
+
+    # Fallback when UFW is inactive: "ufw allow from 5.23.x.x to any port 2222 proto tcp"
+    if [[ -z "$ip" ]]; then
+        ip=$(ufw show added 2>/dev/null | awk -v port="$REMNANODE_PORT" '
+            /ufw allow from / && $0 ~ ("port " port " proto tcp") {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "from" && (i + 1) <= NF) {
+                        print $(i + 1)
+                        exit
+                    }
+                }
+            }')
+    fi
+
+    if [[ -n "$ip" ]] && validate_ip "$ip"; then
+        printf '%s' "$ip"
+    fi
+}
+
+detect_existing_state() {
+    if [[ "$PORT_EXPLICIT" == false && ! -f "$CONFIG_FILE" ]]; then
+        local detected_port
+        detected_port=$(detect_node_port_from_compose)
+        [[ -n "$detected_port" ]] && REMNANODE_PORT="$detected_port"
+    fi
+
+    if [[ -z "$PANEL_IP" ]]; then
+        local detected_ip
+        detected_ip=$(detect_panel_ip_from_ufw)
+        [[ -n "$detected_ip" ]] && PANEL_IP="$detected_ip"
     fi
 }
 
@@ -691,6 +770,7 @@ step_firewall() {
         return 1
     fi
 
+    save_config
     run_with_spinner warn "Reloading UFW rules" ufw reload || true
     msg_ok "Allowed SSH (${SSH_PORT}/tcp), 80/tcp, 443/tcp and restricted ${REMNANODE_PORT}/tcp to ${PANEL_IP}"
 }
@@ -1016,23 +1096,39 @@ run_full_setup() {
 # ==============================================================================
 # Status & Diagnostics
 # ==============================================================================
-get_remnanode_status() {
+get_remnanode_parts() {
+    # Sets NODE_COLOR and NODE_TEXT for ANSI-safe column alignment
     if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-        printf '%snot configured%s' "$C_DIM" "$C_RESET"
+        NODE_COLOR="$C_DIM"
+        NODE_TEXT="not configured"
         return
     fi
     if ! command -v docker &>/dev/null; then
-        printf '%sdocker missing%s' "$C_RED" "$C_RESET"
+        NODE_COLOR="$C_RED"
+        NODE_TEXT="docker missing"
         return
     fi
     local state
     state=$(cd "$REMNANODE_DIR" && docker compose ps --format '{{.State}}' 2>/dev/null | head -n 1 || true)
     if [[ "$state" == "running" ]]; then
-        printf '%s● running%s' "$C_GREEN" "$C_RESET"
+        NODE_COLOR="$C_GREEN"
+        NODE_TEXT="● running"
     elif [[ -n "$state" ]]; then
-        printf '%s● %s%s' "$C_YELLOW" "$state" "$C_RESET"
+        NODE_COLOR="$C_YELLOW"
+        NODE_TEXT="● ${state}"
     else
-        printf '%s● stopped%s' "$C_RED" "$C_RESET"
+        NODE_COLOR="$C_RED"
+        NODE_TEXT="● stopped"
+    fi
+}
+
+get_warp_parts() {
+    if ip link show warp &>/dev/null || systemctl is-active --quiet warp-svc 2>/dev/null || systemctl is-active --quiet wg-quick@warp 2>/dev/null; then
+        WARP_COLOR="$C_GREEN"
+        WARP_TEXT="active"
+    else
+        WARP_COLOR="$C_DIM"
+        WARP_TEXT="not active"
     fi
 }
 
@@ -1048,18 +1144,14 @@ get_ufw_status() {
     fi
 }
 
-get_warp_status() {
-    if ip link show warp &>/dev/null || systemctl is-active --quiet warp-svc 2>/dev/null || systemctl is-active --quiet wg-quick@warp 2>/dev/null; then
-        printf '%sactive%s' "$C_GREEN" "$C_RESET"
-    else
-        printf '%snot active%s' "$C_DIM" "$C_RESET"
-    fi
-}
-
 show_detailed_status() {
     msg_section "System & RemnaNode Status"
 
     local cc qdisc ram iface ssh_p
+    local NODE_COLOR="" NODE_TEXT="" WARP_COLOR="" WARP_TEXT=""
+    get_remnanode_parts
+    get_warp_parts
+
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "n/a")
     qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "n/a")
     ram=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "?")
@@ -1070,9 +1162,9 @@ show_detailed_status() {
     printf '  Update URL    : %s\n' "$UPDATE_URL"
     printf '  Panel IP      : %s (port %s/tcp)\n' "${PANEL_IP:-not set}" "$REMNANODE_PORT"
     printf '  SSH Port      : %s/tcp\n' "$ssh_p"
-    printf '  RemnaNode     : %b\n' "$(get_remnanode_status)"
+    printf '  RemnaNode     : %s%s%s\n' "$NODE_COLOR" "$NODE_TEXT" "$C_RESET"
     printf '  UFW Firewall  : %b\n' "$(get_ufw_status)"
-    printf '  Cloudflare    : %b\n' "$(get_warp_status)"
+    printf '  Cloudflare    : %s%s%s\n' "$WARP_COLOR" "$WARP_TEXT" "$C_RESET"
     printf '  Network       : CC=%s | qdisc=%s | iface=%s | RAM=%sMB\n' "$cc" "$qdisc" "${iface:-n/a}" "$ram"
     printf '  Log File      : %s\n' "$LOG_FILE"
 
@@ -1185,17 +1277,29 @@ print_header() {
     [[ -t 1 ]] && clear
     check_remote_version
 
-    local cc qdisc ram
+    local cc qdisc ram panel_color panel_text
+    local NODE_COLOR="" NODE_TEXT="" WARP_COLOR="" WARP_TEXT=""
+    get_remnanode_parts
+    get_warp_parts
+
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "n/a")
     qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "n/a")
     ram=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "?")
 
+    if [[ -n "$PANEL_IP" ]]; then
+        panel_color="$C_RESET"
+        panel_text="${PANEL_IP}:${REMNANODE_PORT}"
+    else
+        panel_color="$C_DIM"
+        panel_text="not set:${REMNANODE_PORT}"
+    fi
+
     printf '\n'
     printf ' %s%sQUANTEQ%s  %sv%s%s  ·  RemnaNode Manager\n' "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$SCRIPT_VERSION" "$C_RESET"
     printf ' %s──────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-    printf '  Node   : %-26b  BBR  : %s (%s)\n' "$(get_remnanode_status)" "$cc" "$qdisc"
-    printf '  Panel  : %-18s  UFW  : %b\n' "${PANEL_IP:-not set}:${REMNANODE_PORT}" "$(get_ufw_status)"
-    printf '  WARP   : %-26b  RAM  : %s MB\n' "$(get_warp_status)" "$ram"
+    print_status_row "Node"  "$NODE_COLOR"  "$NODE_TEXT"  "BBR" "${cc} (${qdisc})"
+    print_status_row "Panel" "$panel_color" "$panel_text" "UFW" "$(get_ufw_status)"
+    print_status_row "WARP"  "$WARP_COLOR"  "$WARP_TEXT"  "RAM" "${ram} MB"
     printf ' %s──────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
 
     if [[ -n "$REMOTE_VERSION" ]] && version_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
@@ -1293,6 +1397,7 @@ menu_firewall() {
                 if [[ -n "$new_port" ]]; then
                     if [[ "$new_port" =~ ^[0-9]+$ ]] && (( 10#$new_port >= 1 && 10#$new_port <= 65535 )); then
                         REMNANODE_PORT="$new_port"
+                        PORT_EXPLICIT=true
                         save_config
                         step_firewall || true
                     else
@@ -1406,6 +1511,7 @@ main() {
     require_root
     ensure_installed
     load_config
+    detect_existing_state
 
     case "$ACTION" in
         menu)   menu_main ;;
