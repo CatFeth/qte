@@ -731,7 +731,7 @@ step_firewall() {
     ufw default allow outgoing >>"$LOG_FILE" 2>&1 || true
 
     # Always allow detected SSH port before enabling UFW to prevent lockout
-    ufw allow "${SSH_PORT}/tcp" comment "SSH" >>"$LOG_FILE" 2>&1 || {
+    ufw allow "${SSH_PORT}/tcp" >>"$LOG_FILE" 2>&1 || {
         msg_err "Failed to allow SSH port ${SSH_PORT}/tcp in UFW. Aborting UFW changes!"
         return 1
     }
@@ -739,8 +739,8 @@ step_firewall() {
         msg_warn "Detected custom SSH port ${SSH_PORT}/tcp — allowed in UFW to prevent lockout"
     fi
 
-    ufw allow 80/tcp comment "HTTP" >>"$LOG_FILE" 2>&1 || true
-    ufw allow 443/tcp comment "HTTPS" >>"$LOG_FILE" 2>&1 || true
+    ufw allow 80/tcp >>"$LOG_FILE" 2>&1 || true
+    ufw allow 443/tcp >>"$LOG_FILE" 2>&1 || true
 
     if [[ "$CLOSE_UDP_443" == true ]]; then
         ufw --force delete allow 443/udp >>"$LOG_FILE" 2>&1 || true
@@ -765,7 +765,7 @@ step_firewall() {
         done <<<"$rule_nums"
     fi
 
-    if ! ufw allow from "$PANEL_IP" to any port "$REMNANODE_PORT" proto tcp comment "RemnaNode Panel" >>"$LOG_FILE" 2>&1; then
+    if ! ufw allow from "$PANEL_IP" to any port "$REMNANODE_PORT" >>"$LOG_FILE" 2>&1; then
         msg_err "Failed to add UFW rule for Panel IP ${PANEL_IP} -> ${REMNANODE_PORT}/tcp (check ${LOG_FILE})."
         return 1
     fi
