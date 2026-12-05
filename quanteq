@@ -823,7 +823,7 @@ configure_icmp_output_limit() {
             # Pass 1: remove any existing managed block
             n = 0
             for (i = 1; i <= NR; i++) {
-                if (lines[i] == header) {
+                if (lines[i] == header || lines[i] ~ /^# --- ICMP unreachable rate-limit \([^)]+\) ---$/) {
                     i++
                     while (i <= NR && lines[i] ~ ("^-A " chain " " match_str)) i++
                     if (i <= NR && lines[i] == "") i++
