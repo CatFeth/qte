@@ -9,10 +9,11 @@ set -uo pipefail
 
 # --- Metadata & URLs ---
 readonly SCRIPT_NAME="quanteq"
-readonly SCRIPT_VERSION="2.0.3"
+readonly SCRIPT_VERSION="2.1.1"
 readonly UPDATE_URL="https://qte.catfeth.link"
 readonly FALLBACK_URL="https://raw.githubusercontent.com/CatFeth/qte/main/quanteq"
 readonly WARP_INSTALL_URL="https://raw.githubusercontent.com/distillium/warp-native/main/install.sh"
+readonly WARP_UNINSTALL_URL="https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh"
 
 # --- Paths ---
 readonly APP_DIR="/opt/quanteq"
@@ -22,6 +23,10 @@ readonly LOG_DIR="${APP_DIR}/logs"
 readonly LOG_FILE="${LOG_DIR}/quanteq.log"
 readonly BIN_LINK="/usr/local/bin/${SCRIPT_NAME}"
 readonly REMNANODE_DIR="/opt/remnanode"
+readonly SYSCTL_CONF="/etc/sysctl.d/99-zz-quanteq-network.conf"
+readonly LEGACY_SYSCTL_D="/etc/sysctl.d/99-network-tune.conf"
+readonly SYSTEMD_LIMITS_CONF="/etc/systemd/system.conf.d/99-quanteq-limits.conf"
+readonly LEGACY_SYSTEMD_LIMITS_CONF="/etc/systemd/system.conf.d/limits.conf"
 
 readonly ICMP_RATE_LIMIT="5/s"
 readonly ICMP_RATE_BURST="10"
@@ -29,12 +34,17 @@ readonly ICMP_RATE_BURST="10"
 # --- Preserve original CLI arguments before any shift ---
 readonly ORIG_ARGS=("$@")
 
-# --- Locale setup (avoid grep -q SIGPIPE under pipefail) ---
-if locale -a 2>/dev/null | grep -iE '^c\.utf-?8$' >/dev/null; then
-    export LC_ALL=C.UTF-8
+# --- Locale setup (avoid grep -q / head SIGPIPE under pipefail) ---
+_utf8_locale=$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^c\.utf-?8$/ { loc = $0 } END { if (loc != "") print loc }' || true)
+if [[ -n "$_utf8_locale" ]]; then
+    export LC_ALL="$_utf8_locale"
+    readonly IS_UTF8=true
 else
     export LC_ALL=C
+    readonly IS_UTF8=false
 fi
+unset _utf8_locale
+
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
 export UCF_FORCE_CONFOLD=1
@@ -43,6 +53,7 @@ export UCF_FORCE_CONFOLD=1
 PANEL_IP=""
 REMNANODE_PORT="2222"
 PORT_EXPLICIT=false
+PORT_FROM_CONFIG=false
 SSH_PORT=""
 CLOSE_UDP_443=true
 UDP_443_EXPLICIT=false
@@ -58,6 +69,7 @@ SPINNER_ACTIVE=false
 TMP_FILES=()
 REMOTE_VERSION=""
 UPDATE_CHECKED=false
+IPV6_CAPABLE=false
 IPV6_USABLE=false
 
 # --- Colors & UI ---
@@ -81,7 +93,27 @@ else
     readonly CLEAR_LINE=""
 fi
 
-readonly SPINNER_FRAMES=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+if [[ "$IS_UTF8" == true ]]; then
+    readonly SYM_OK="✓"
+    readonly SYM_INFO="•"
+    readonly SYM_ERR="✗"
+    readonly SYM_PROMPT="▸"
+    readonly SYM_DOT="●"
+    readonly SYM_ELLIPSIS="…"
+    readonly LINE_THIN="──────────────────────────────────────────────────────────"
+    readonly LINE_BOLD="════════════════════════════════════════════════════"
+    readonly SPINNER_FRAMES=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+else
+    readonly SYM_OK="OK"
+    readonly SYM_INFO="*"
+    readonly SYM_ERR="X"
+    readonly SYM_PROMPT=">"
+    readonly SYM_DOT="*"
+    readonly SYM_ELLIPSIS="..."
+    readonly LINE_THIN="----------------------------------------------------------"
+    readonly LINE_BOLD="===================================================="
+    readonly SPINNER_FRAMES=("-" "\\" "|" "/")
+fi
 
 # ==============================================================================
 # Cleanup, Traps & TTY Helpers
@@ -90,15 +122,59 @@ has_tty() {
     ( exec </dev/tty ) 2>/dev/null
 }
 
+is_systemd_running() {
+    command -v systemctl &>/dev/null && [[ -d /run/systemd/system ]]
+}
+
+# Recursively terminate a process tree with SIGTERM (or given signal)
+kill_tree() {
+    local root_pid="$1"
+    local sig="${2:-TERM}"
+    local -a children=()
+    local child=""
+
+    if command -v pgrep &>/dev/null; then
+        while IFS= read -r child; do
+            [[ "$child" =~ ^[0-9]+$ ]] && children+=("$child")
+        done < <(pgrep -P "$root_pid" 2>/dev/null || true)
+    elif [[ -d /proc ]]; then
+        local stat_file pid ppid
+        for stat_file in /proc/[0-9]*/stat; do
+            [[ -r "$stat_file" ]] || continue
+            ppid=$(awk '{gsub(/.*\) /, ""); print $2}' "$stat_file" 2>/dev/null || true)
+            if [[ "$ppid" == "$root_pid" ]]; then
+                pid="${stat_file#/proc/}"
+                pid="${pid%/stat}"
+                [[ "$pid" =~ ^[0-9]+$ ]] && children+=("$pid")
+            fi
+        done
+    fi
+
+    for child in ${children[@]+"${children[@]}"}; do
+        kill_tree "$child" "$sig"
+    done
+
+    if kill -0 "$root_pid" 2>/dev/null; then
+        kill "-${sig}" "$root_pid" 2>/dev/null || true
+    fi
+}
+
 cleanup_resources() {
     if [[ -n "$ACTIVE_PID" ]] && kill -0 "$ACTIVE_PID" 2>/dev/null; then
-        pkill -TERM -P "$ACTIVE_PID" 2>/dev/null || true
-        kill "$ACTIVE_PID" 2>/dev/null || true
+        kill_tree "$ACTIVE_PID" TERM
+        local i
+        for (( i = 0; i < 15; i++ )); do
+            kill -0 "$ACTIVE_PID" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$ACTIVE_PID" 2>/dev/null; then
+            kill_tree "$ACTIVE_PID" KILL
+        fi
         wait "$ACTIVE_PID" 2>/dev/null || true
         ACTIVE_PID=""
     fi
     if (( ${#TMP_FILES[@]} > 0 )); then
-        rm -f "${TMP_FILES[@]}" 2>/dev/null || true
+        rm -f -- "${TMP_FILES[@]}" 2>/dev/null || true
         TMP_FILES=()
     fi
     if [[ "$SPINNER_ACTIVE" == true && -t 1 ]]; then
@@ -119,19 +195,54 @@ trap on_signal INT TERM HUP
 # Allocate a temporary file in the caller's variable (no subshell!) so EXIT trap always cleans it
 make_temp() {
     local -n _out_var="$1"
-    local _tmp
-    _tmp=$(mktemp) || { msg_err "Failed to create temporary file."; return 1; }
+    local _suffix="${2:-}"
+    local _tmp=""
+    if [[ -n "$_suffix" ]]; then
+        _tmp=$(mktemp "/tmp/${SCRIPT_NAME}.XXXXXX${_suffix}" 2>/dev/null || mktemp) || { msg_err "Failed to create temporary file."; return 1; }
+    else
+        _tmp=$(mktemp) || { msg_err "Failed to create temporary file."; return 1; }
+    fi
     TMP_FILES+=("$_tmp")
     _out_var="$_tmp"
+}
+
+# Remove a tracked temp file immediately once it is no longer needed
+release_temp() {
+    local target="${1:-}"
+    [[ -n "$target" ]] || return 0
+    rm -f -- "$target" 2>/dev/null || true
+    local -a remaining=()
+    local f
+    for f in ${TMP_FILES[@]+"${TMP_FILES[@]}"}; do
+        [[ "$f" != "$target" ]] && remaining+=("$f")
+    done
+    TMP_FILES=(${remaining[@]+"${remaining[@]}"})
+}
+
+# Atomically install a file via same-directory staging + rename(2) (new inode, safe for self-update)
+atomic_install() {
+    local mode="$1" src="$2" dest="$3"
+    local dest_dir staged
+    dest_dir=$(dirname "$dest")
+    mkdir -p "$dest_dir" || return 1
+    staged=$(mktemp "${dest_dir}/.${SCRIPT_NAME}.tmp.XXXXXX") || return 1
+    TMP_FILES+=("$staged")
+
+    if ! cp -f -- "$src" "$staged" || ! chmod "$mode" "$staged" || ! mv -f -- "$staged" "$dest"; then
+        release_temp "$staged"
+        return 1
+    fi
+    release_temp "$staged"
+    return 0
 }
 
 # ==============================================================================
 # Output Helpers
 # ==============================================================================
-msg_ok()   { printf ' %s[✓]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
-msg_info() { printf ' %s[•]%s %s\n' "$C_CYAN" "$C_RESET" "$1"; }
+msg_ok()   { printf ' %s[%s]%s %s\n' "$C_GREEN" "$SYM_OK" "$C_RESET" "$1"; }
+msg_info() { printf ' %s[%s]%s %s\n' "$C_CYAN" "$SYM_INFO" "$C_RESET" "$1"; }
 msg_warn() { printf ' %s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
-msg_err()  { printf ' %s[✗]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
+msg_err()  { printf ' %s[%s]%s %s\n' "$C_RED" "$SYM_ERR" "$C_RESET" "$1" >&2; }
 
 msg_section() {
     printf '\n%s%s── %s %s\n' "$C_BOLD" "$C_CYAN" "$1" "$C_RESET"
@@ -144,11 +255,18 @@ pause_prompt() {
     fi
 }
 
-# Print 2-column dashboard row with exact visible-width padding (ANSI-safe)
+# Print 2-column dashboard row with exact visible-width padding (ANSI- & IPv6-safe)
 print_status_row() {
     local l_label="$1" l_color="$2" l_text="$3"
     local r_label="$4" r_val="$5"
-    local col_width=23
+    local col_width=24
+    local max_len=$(( col_width - 2 ))
+
+    if (( ${#l_text} > max_len )); then
+        local ell_len=${#SYM_ELLIPSIS}
+        l_text="${l_text:0:$(( max_len - ell_len ))}${SYM_ELLIPSIS}"
+    fi
+
     local pad=$(( col_width - ${#l_text} ))
     (( pad < 2 )) && pad=2
 
@@ -158,16 +276,25 @@ print_status_row() {
         "$r_label" "$r_val"
 }
 
-# run_with_spinner <fatal|warn> <label> <command...>
+ensure_log_file() {
+    mkdir -p "$LOG_DIR"
+    chmod 750 "$LOG_DIR" 2>/dev/null || true
+    if [[ ! -f "$LOG_FILE" ]]; then
+        : > "$LOG_FILE"
+        chmod 640 "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+
+# run_with_spinner <fatal|err|warn> <label> <command...>
 run_with_spinner() {
     local mode="$1"
     local label="$2"
     shift 2
 
-    mkdir -p "$LOG_DIR"
+    ensure_log_file
     printf '\n=== [%s] %s ===\n$ %s\n' "$(date -Is)" "$label" "$*" >>"$LOG_FILE"
 
-    "$@" >>"$LOG_FILE" 2>&1 &
+    "$@" </dev/null >>"$LOG_FILE" 2>&1 &
     ACTIVE_PID=$!
 
     local frame_idx=0
@@ -192,12 +319,12 @@ run_with_spinner() {
         return 0
     fi
 
-    if [[ "$mode" == "fatal" ]]; then
+    if [[ "$mode" == "fatal" || "$mode" == "err" ]]; then
         msg_err "${label} (failed, exit code ${rc}). Last log lines:"
         tail -n 15 "$LOG_FILE" >&2 || true
         return "$rc"
     else
-        msg_warn "${label} (completed with warnings, check ${LOG_FILE})"
+        msg_warn "${label} (completed with warnings, exit code ${rc}; check ${LOG_FILE})"
         return "$rc"
     fi
 }
@@ -210,13 +337,13 @@ download_script_to() {
     local connect_timeout="${2:-10}"
     local max_time="${3:-30}"
 
-    if curl -fsSL -H "Cache-Control: no-cache" \
+    if curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
         --connect-timeout "$connect_timeout" --max-time "$max_time" \
         "$UPDATE_URL" -o "$dest" && [[ -s "$dest" ]]; then
         return 0
     fi
 
-    if curl -fsSL -H "Cache-Control: no-cache" \
+    if curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
         --connect-timeout "$connect_timeout" --max-time "$max_time" \
         "$FALLBACK_URL" -o "$dest" && [[ -s "$dest" ]]; then
         return 0
@@ -230,13 +357,34 @@ is_valid_bash_script() {
     [[ -s "$file" ]] || return 1
     local first_line=""
     IFS= read -r first_line < "$file" || true
-    first_line="${first_line%$'\r'}"
+    # Reject CRLF line endings that break Linux shebang execution
+    [[ "$first_line" == *$'\r' ]] && return 1
     [[ "$first_line" =~ ^#!(/usr/bin/env[[:space:]]+bash|/bin/bash)([[:space:]]|$) ]]
+}
+
+extract_script_version() {
+    local file="$1"
+    awk -F'"' '/^readonly SCRIPT_VERSION=/ { print $2; exit }' "$file" 2>/dev/null || true
+}
+
+is_quanteq_script() {
+    local file="$1"
+    is_valid_bash_script "$file" || return 1
+    head -c 4096 "$file" 2>/dev/null | grep -F 'readonly SCRIPT_NAME="quanteq"' >/dev/null || return 1
+    local ver
+    ver=$(extract_script_version "$file")
+    [[ "$ver" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+    bash -n "$file" 2>/dev/null || return 1
+    return 0
 }
 
 validate_port() {
     local port="$1"
-    [[ "$port" =~ ^[0-9]+$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 ))
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    # Strip leading zeros before length/range check to prevent 64-bit integer overflow
+    local trimmed="${port#"${port%%[!0]*}"}"
+    [[ -n "$trimmed" && ${#trimmed} -le 5 ]] || return 1
+    (( trimmed >= 1 && trimmed <= 65535 ))
 }
 
 validate_ip() {
@@ -251,30 +399,28 @@ validate_ip() {
             [[ "$octet" =~ ^0[0-9]+$ ]] && return 1
             (( 10#$octet > 255 )) && return 1
         done
-        [[ "$ip" == "0.0.0.0" ]] && return 1
+        [[ "$ip" == "0.0.0.0" || "$ip" == "255.255.255.255" ]] && return 1
         return 0
     fi
 
-    # IPv6 check (reject unspecified :: / all-zero and malformed colons)
+    # IPv6 check (reject unspecified :: / all-zero, multicast ff00::/8, and malformed colons)
     if [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" != *:::* ]]; then
         if command -v python3 &>/dev/null; then
             python3 -c '
 import ipaddress, sys
 addr = ipaddress.IPv6Address(sys.argv[1])
-sys.exit(1 if addr.is_unspecified else 0)
+sys.exit(1 if (addr.is_unspecified or addr.is_multicast) else 0)
 ' "$ip" &>/dev/null
             return $?
         fi
 
         # Pure-bash fallback IPv6 validator
-        # Reject single leading/trailing colon
         [[ "$ip" =~ ^:[^:] || "$ip" =~ [^:]:$ || "$ip" == ":" || "$ip" == "::" ]] && return 1
+        [[ "${ip,,}" =~ ^ff[0-9a-f]{2}: ]] && return 1
 
-        # Reject all-zero IPv6 (e.g. 0:0:0:0:0:0:0:0 or 0::0)
         local stripped="${ip//[:0]/}"
         [[ -z "$stripped" ]] && return 1
 
-        # Count '::' occurrences (at most one allowed)
         local without_dc="${ip//::/}"
         local dc_count=$(( (${#ip} - ${#without_dc}) / 2 ))
         (( dc_count > 1 )) && return 1
@@ -308,6 +454,23 @@ is_ipv6() {
     [[ "$1" == *:* ]]
 }
 
+normalize_ip() {
+    local ip="$1"
+    if is_ipv6 "$ip"; then
+        if command -v python3 &>/dev/null; then
+            local canonical=""
+            canonical=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv6Address(sys.argv[1]).compressed)' "$ip" 2>/dev/null || true)
+            if [[ -n "$canonical" ]]; then
+                printf '%s' "$canonical"
+                return 0
+            fi
+        fi
+        printf '%s' "${ip,,}"
+    else
+        printf '%s' "$ip"
+    fi
+}
+
 format_host_port() {
     local host="$1" port="$2"
     if is_ipv6 "$host"; then
@@ -332,6 +495,7 @@ ${C_BOLD}Usage:${C_RESET}
   ${SCRIPT_NAME} setup [OPTIONS]      Run full node deployment
   ${SCRIPT_NAME} status               Show system & node status
   ${SCRIPT_NAME} logs                 Attach to RemnaNode container logs
+  ${SCRIPT_NAME} xlogs                Show Xray Core logs (docker exec xlogs)
   ${SCRIPT_NAME} update               Update ${SCRIPT_NAME} from ${UPDATE_URL}
   ${SCRIPT_NAME} remove               Uninstall ${SCRIPT_NAME} from system
 
@@ -350,25 +514,27 @@ EOF
 
 parse_args() {
     local has_setup_flags=false
-
-    if [[ $# -gt 0 ]]; then
-        case "$1" in
-            setup|status|logs|update|remove|menu)
-                ACTION="$1"
-                shift
-                ;;
-        esac
-    fi
+    local action_explicit=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            setup|status|logs|xlogs|update|remove|menu)
+                if [[ "$action_explicit" == true ]]; then
+                    msg_err "Unexpected extra command: $1"
+                    usage
+                    exit 1
+                fi
+                ACTION="$1"
+                action_explicit=true
+                shift
+                ;;
             -p|--panel-ip)
                 [[ $# -lt 2 || -z "${2:-}" ]] && { msg_err "Option $1 requires an IP argument."; exit 1; }
                 if ! validate_ip "$2"; then
                     msg_err "Invalid IP address for $1: $2"
                     exit 1
                 fi
-                PANEL_IP="$2"
+                PANEL_IP=$(normalize_ip "$2")
                 has_setup_flags=true
                 shift 2
                 ;;
@@ -404,8 +570,12 @@ parse_args() {
     done
 
     # Backward compatibility: flags without explicit subcommand trigger full setup
-    if [[ "$ACTION" == "menu" && "$has_setup_flags" == true ]]; then
+    if [[ "$action_explicit" == false && "$has_setup_flags" == true ]]; then
         ACTION="setup"
+    elif [[ "$ACTION" != "setup" && "$has_setup_flags" == true ]]; then
+        msg_err "Setup options cannot be combined with '${ACTION}'."
+        usage
+        exit 1
     fi
 }
 
@@ -415,14 +585,10 @@ parse_args() {
 require_root() {
     if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
         if command -v sudo &>/dev/null; then
-            local target=""
+            # Only re-exec via sudo when invoked from a real regular script file.
+            # Never silently execute an outdated installed copy when invoked via pipe/process substitution.
             if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
-                target="${BASH_SOURCE[0]}"
-            elif [[ -x "$SCRIPT_PATH" ]]; then
-                target="$SCRIPT_PATH"
-            fi
-
-            if [[ -n "$target" ]]; then
+                local target="${BASH_SOURCE[0]}"
                 local -a sudo_env=()
                 [[ -n "${SSH_CONNECTION:-}" ]] && sudo_env+=("SSH_CONNECTION=${SSH_CONNECTION}")
                 [[ -n "${EDITOR:-}" ]] && sudo_env+=("EDITOR=${EDITOR}")
@@ -446,6 +612,9 @@ ensure_installed() {
     chmod 755 "$APP_DIR"
     chmod 750 "$LOG_DIR"
 
+    # Let update_script handle download & installation itself
+    [[ "$ACTION" == "update" ]] && return 0
+
     local self_real="" target_real=""
     if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
         self_real=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
@@ -456,9 +625,12 @@ ensure_installed() {
 
     if [[ -n "$self_real" && -f "$self_real" ]]; then
         if [[ "$self_real" != "$target_real" ]]; then
-            install -m 755 "$self_real" "$SCRIPT_PATH"
-            ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
-            msg_ok "Installed globally as '${SCRIPT_NAME}' (${BIN_LINK})"
+            if atomic_install 755 "$self_real" "$SCRIPT_PATH"; then
+                ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
+                msg_ok "Installed globally as '${SCRIPT_NAME}' (${BIN_LINK})"
+            else
+                msg_warn "Failed to install ${SCRIPT_NAME} into ${SCRIPT_PATH}."
+            fi
         elif [[ ! -L "$BIN_LINK" ]] || [[ "$(readlink -f "$BIN_LINK" 2>/dev/null || true)" != "$SCRIPT_PATH" ]]; then
             ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
         fi
@@ -466,18 +638,34 @@ ensure_installed() {
         # Running via process substitution or pipe: bash <(curl -fsSL https://qte.catfeth.link)
         local installed_ver=""
         if [[ -x "$SCRIPT_PATH" ]]; then
-            installed_ver=$(awk -F'"' '/^readonly SCRIPT_VERSION=/ {print $2; exit}' "$SCRIPT_PATH" 2>/dev/null || true)
+            installed_ver=$(extract_script_version "$SCRIPT_PATH")
         fi
 
-        if [[ ! -x "$SCRIPT_PATH" ]] || [[ "$installed_ver" != "$SCRIPT_VERSION" ]]; then
+        local need_install=false
+        if [[ ! -x "$SCRIPT_PATH" ]]; then
+            need_install=true
+        elif [[ -z "$installed_ver" ]] || version_gt "$SCRIPT_VERSION" "$installed_ver"; then
+            need_install=true
+        fi
+
+        if [[ "$need_install" == true ]]; then
             if command -v curl &>/dev/null; then
                 local tmp=""
-                if make_temp tmp && download_script_to "$tmp" 10 30 2>/dev/null \
-                    && is_valid_bash_script "$tmp" && bash -n "$tmp" 2>/dev/null; then
-                    install -m 755 "$tmp" "$SCRIPT_PATH"
-                    ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
-                    msg_ok "Installed globally as '${SCRIPT_NAME}' (${BIN_LINK}) — run '${SCRIPT_NAME}' anytime"
+                if make_temp tmp && download_script_to "$tmp" 10 30 2>/dev/null && is_quanteq_script "$tmp"; then
+                    local dl_ver
+                    dl_ver=$(extract_script_version "$tmp")
+                    if [[ ! -x "$SCRIPT_PATH" || -z "$installed_ver" ]] || version_gt "$dl_ver" "$installed_ver"; then
+                        if atomic_install 755 "$tmp" "$SCRIPT_PATH"; then
+                            ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
+                            msg_ok "Installed globally as '${SCRIPT_NAME}' (${BIN_LINK}) — run '${SCRIPT_NAME}' anytime"
+                        fi
+                    fi
+                else
+                    msg_warn "Could not auto-install '${SCRIPT_NAME}' to ${SCRIPT_PATH} (continuing current session)."
                 fi
+                release_temp "$tmp"
+            else
+                msg_warn "curl not found — skipping global installation of '${SCRIPT_NAME}'."
             fi
         elif [[ ! -L "$BIN_LINK" ]] || [[ "$(readlink -f "$BIN_LINK" 2>/dev/null || true)" != "$SCRIPT_PATH" ]]; then
             ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
@@ -485,7 +673,7 @@ ensure_installed() {
     fi
 }
 
-# Remove leftover temp copies of quanteq created by old versions (make_temp-in-subshell bug).
+# Remove leftover temp copies of quanteq created by older versions.
 # Strictly limited: regular files owned by us, older than 60 min, containing the quanteq marker.
 cleanup_stale_temp_files() {
     local f
@@ -509,24 +697,37 @@ rotate_log_if_needed() {
     fi
 }
 
+trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 load_config() {
     [[ -f "$CONFIG_FILE" ]] || return 0
     local key val
     while IFS='=' read -r key val || [[ -n "${key:-}" ]]; do
-        key="${key%$'\r'}"
-        val="${val%$'\r'}"
+        key=$(trim_ws "${key%$'\r'}")
+        val=$(trim_ws "${val%$'\r'}")
         [[ -z "$key" || "$key" == \#* ]] && continue
-        val="${val%\"}"
-        val="${val#\"}"
+        if [[ "$val" == \"*\" && "$val" == *\" ]]; then
+            val="${val#\"}"
+            val="${val%\"}"
+        elif [[ "$val" == \'*\' && "$val" == *\' ]]; then
+            val="${val#\'}"
+            val="${val%\'}"
+        fi
         case "$key" in
             PANEL_IP)
                 if [[ -z "$PANEL_IP" ]] && validate_ip "$val"; then
-                    PANEL_IP="$val"
+                    PANEL_IP=$(normalize_ip "$val")
                 fi
                 ;;
             REMNANODE_PORT)
                 if [[ "$PORT_EXPLICIT" == false ]] && validate_port "$val"; then
                     REMNANODE_PORT="$((10#$val))"
+                    PORT_FROM_CONFIG=true
                 fi
                 ;;
             SSH_PORT)
@@ -554,7 +755,10 @@ REMNANODE_PORT="${REMNANODE_PORT}"
 SSH_PORT="${SSH_PORT}"
 CLOSE_UDP_443="${CLOSE_UDP_443}"
 EOF
-    install -m 600 "$tmp" "$CONFIG_FILE"
+    local rc=0
+    atomic_install 600 "$tmp" "$CONFIG_FILE" || rc=$?
+    release_temp "$tmp"
+    return "$rc"
 }
 
 # ==============================================================================
@@ -565,49 +769,168 @@ check_os() {
         msg_err "Cannot detect OS (/etc/os-release missing)."
         return 1
     fi
-    # shellcheck source=/dev/null
-    . /etc/os-release
-    if [[ "${ID:-}" != "debian" && "${ID:-}" != "ubuntu" && "${ID_LIKE:-}" != *debian* ]]; then
-        msg_err "Unsupported OS: ${PRETTY_NAME:-unknown}. Debian/Ubuntu required."
+    local os_pretty=""
+    os_pretty=$(
+        # shellcheck source=/dev/null
+        . /etc/os-release
+        if [[ "${ID:-}" == "debian" || "${ID:-}" == "ubuntu" || "${ID_LIKE:-}" == *debian* ]]; then
+            exit 0
+        fi
+        printf '%s' "${PRETTY_NAME:-unknown}"
+        exit 1
+    ) || {
+        msg_err "Unsupported OS: ${os_pretty:-unknown}. Debian/Ubuntu required."
         return 1
-    fi
+    }
     return 0
 }
 
-detect_ssh_port() {
-    local port=""
+# Detect all active/configured SSH ports (handles SSH_CONNECTION, Ubuntu 24.04 ssh.socket,
+# live ss sockets, sshd -T, and sshd_config.d/*) so UFW never causes an SSH lockout.
+detect_all_ssh_ports() {
+    local -a ports=()
+    local -A seen=()
+    local p=""
+
+    _add_ssh_port() {
+        local candidate="$1"
+        if validate_port "$candidate"; then
+            local norm="$((10#$candidate))"
+            if [[ -z "${seen[$norm]:-}" ]]; then
+                seen[$norm]=1
+                ports+=("$norm")
+            fi
+        fi
+    }
+
+    # 1. Current live SSH session port (highest priority)
     if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        port=$(awk '{print $4}' <<<"$SSH_CONNECTION")
+        p=$(awk '{print $4}' <<<"$SSH_CONNECTION")
+        _add_ssh_port "$p"
     fi
-    if [[ -z "$port" ]] && command -v sshd &>/dev/null; then
-        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
+
+    # 2. Systemd socket-activated SSH (Ubuntu 22.10+ / 24.04 default ssh.socket)
+    if is_systemd_running && systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        while IFS= read -r p; do
+            _add_ssh_port "$p"
+        done < <(
+            systemctl show -p Listen ssh.socket 2>/dev/null \
+                | sed 's/^Listen=//' \
+                | grep -oE '(:[0-9]+|^[0-9]+|[[:space:]][0-9]+)[[:space:]]*\(Stream\)' \
+                | grep -oE '[0-9]+' || true
+        )
     fi
-    if [[ -z "$port" && -f /etc/ssh/sshd_config ]]; then
-        port=$(awk 'tolower($1)=="port" {print $2; exit}' /etc/ssh/sshd_config)
+
+    # 3. Live listening sshd TCP sockets (including OpenSSH 9.8+ sshd-session)
+    if command -v ss &>/dev/null; then
+        while IFS= read -r p; do
+            _add_ssh_port "$p"
+        done < <(
+            ss -H -tlnp 2>/dev/null | awk '
+                /"sshd(-session)?"/ {
+                    addr = $4
+                    sub(/.*:/, "", addr)
+                    if (addr ~ /^[0-9]+$/) print addr
+                }' || true
+        )
     fi
-    if validate_port "$port"; then
-        printf '%s' "$((10#$port))"
-    else
-        printf '22'
+
+    # 4. Effective sshd configuration (only if socket activation is not exclusively controlling ports,
+    #    or if nothing was detected yet)
+    if (( ${#ports[@]} == 0 )) || ! (is_systemd_running && systemctl is-active --quiet ssh.socket 2>/dev/null); then
+        local found_from_sshd_t=false
+        if command -v sshd &>/dev/null; then
+            local sshd_out=""
+            sshd_out=$(sshd -T 2>/dev/null || sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null || true)
+            if [[ -n "$sshd_out" ]]; then
+                while IFS= read -r p; do
+                    _add_ssh_port "$p"
+                    found_from_sshd_t=true
+                done < <(awk '$1 == "port" { print $2 }' <<<"$sshd_out")
+            fi
+        fi
+
+        if [[ "$found_from_sshd_t" == false ]]; then
+            local cfg
+            for cfg in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+                [[ -f "$cfg" ]] || continue
+                while IFS= read -r p; do
+                    _add_ssh_port "$p"
+                done < <(awk 'tolower($1) == "port" { print $2 }' "$cfg" 2>/dev/null || true)
+            done
+        fi
     fi
+
+    unset -f _add_ssh_port
+
+    if (( ${#ports[@]} == 0 )); then
+        ports=(22)
+    fi
+
+    printf '%s' "${ports[*]}"
+}
+
+detect_ssh_port() {
+    local all_ports
+    all_ports=$(detect_all_ssh_ports)
+    printf '%s' "${all_ports%% *}"
 }
 
 detect_node_port_from_compose() {
     local compose="${REMNANODE_DIR}/docker-compose.yml"
-    [[ -f "$compose" ]] || return 0
+    local env_file="${REMNANODE_DIR}/.env"
     local port=""
-    port=$(awk '
-        {
-            line = $0
-            sub(/#.*/, "", line)
-            if (line ~ /^[[:space:]]*(-[[:space:]]*)?["\047]?(APP_PORT|NODE_PORT)[[:space:]]*[:=]/) {
-                sub(/^[[:space:]]*(-[[:space:]]*)?["\047]?(APP_PORT|NODE_PORT)[[:space:]]*[:=][[:space:]]*["\047]?/, "", line)
-                if (match(line, /^[0-9]+/)) {
-                    print substr(line, RSTART, RLENGTH)
-                    exit
+
+    # Prefer resolved docker compose config when available (handles ${NODE_PORT:-2222}, env_file, anchors)
+    if [[ -f "$compose" ]] && command -v docker &>/dev/null && docker compose version &>/dev/null; then
+        local resolved=""
+        resolved=$(docker compose --project-directory "$REMNANODE_DIR" config 2>/dev/null || true)
+        if [[ -n "$resolved" ]]; then
+            port=$(awk '
+                {
+                    line = $0
+                    sub(/#.*/, "", line)
+                    if (line ~ /^[[:space:]]*(-[[:space:]]*)?["\047]?(NODE_PORT|APP_PORT)[[:space:]]*[:=]/) {
+                        sub(/^[[:space:]]*(-[[:space:]]*)?["\047]?(NODE_PORT|APP_PORT)[[:space:]]*[:=][[:space:]]*["\047]?/, "", line)
+                        if (match(line, /^[0-9]+/)) {
+                            print substr(line, RSTART, RLENGTH)
+                            exit
+                        }
+                    }
+                }' <<<"$resolved" || true)
+        fi
+    fi
+
+    if [[ -z "$port" && -f "$compose" ]]; then
+        port=$(awk '
+            {
+                line = $0
+                sub(/#.*/, "", line)
+                if (line ~ /^[[:space:]]*(-[[:space:]]*)?["\047]?(NODE_PORT|APP_PORT)[[:space:]]*[:=]/) {
+                    sub(/^[[:space:]]*(-[[:space:]]*)?["\047]?(NODE_PORT|APP_PORT)[[:space:]]*[:=][[:space:]]*["\047]?/, "", line)
+                    if (match(line, /^[0-9]+/)) {
+                        print substr(line, RSTART, RLENGTH)
+                        exit
+                    }
                 }
-            }
-        }' "$compose" 2>/dev/null || true)
+            }' "$compose" 2>/dev/null || true)
+    fi
+
+    if [[ -z "$port" && -f "$env_file" ]]; then
+        port=$(awk '
+            {
+                line = $0
+                sub(/#.*/, "", line)
+                if (line ~ /^[[:space:]]*(NODE_PORT|APP_PORT)[[:space:]]*=/) {
+                    sub(/^[[:space:]]*(NODE_PORT|APP_PORT)[[:space:]]*=[[:space:]]*["\047]?/, "", line)
+                    if (match(line, /^[0-9]+/)) {
+                        print substr(line, RSTART, RLENGTH)
+                        exit
+                    }
+                }
+            }' "$env_file" 2>/dev/null || true)
+    fi
+
     if validate_port "$port"; then
         printf '%s' "$((10#$port))"
     fi
@@ -617,34 +940,44 @@ detect_panel_ip_from_ufw() {
     command -v ufw &>/dev/null || return 0
     local ip=""
 
-    # Active UFW output: "2222/tcp ALLOW 5.23.x.x" or legacy "2222 ALLOW 5.23.x.x"
+    # Active UFW output: strictly match ALLOW IN rules with a specific source IP (ignore DENY/OUT/Anywhere)
     ip=$(ufw status 2>/dev/null | awk -v p_tcp="${REMNANODE_PORT}/tcp" -v p_raw="${REMNANODE_PORT}" '
         $1 == p_tcp || $1 == p_raw {
+            is_allow = 0
+            is_out = 0
+            src = ""
             for (i = 2; i <= NF; i++) {
-                if ($i == "ALLOW" || $i == "IN" || $i == "OUT" || $i == "(v6)") continue
                 if ($i ~ /^#/) break
-                if ($i != "Anywhere") {
-                    print $i
-                    exit
+                if ($i == "ALLOW") { is_allow = 1; continue }
+                if ($i == "DENY" || $i == "REJECT" || $i == "LIMIT") { is_allow = 0; break }
+                if ($i == "OUT" || $i == "FWD") { is_out = 1; break }
+                if ($i == "IN" || $i == "(v6)") continue
+                if ($i == "on") { i++; continue }
+                if (is_allow && src == "") {
+                    src = $i
+                    break
                 }
+            }
+            if (is_allow && !is_out && src != "" && src != "Anywhere" && src != "Anywhere(v6)") {
+                print src
+                exit
             }
         }' || true)
 
-    # Fallback when UFW is inactive: "ufw allow from 5.23.x.x to any port 2222 [proto tcp]"
+    # Fallback when UFW is inactive: order-independent parse of "ufw show added"
     if [[ -z "$ip" ]]; then
         ip=$(ufw show added 2>/dev/null | awk -v port="$REMNANODE_PORT" '
-            /ufw allow from / {
-                has_port = 0
-                from_ip = ""
-                for (i = 1; i <= NF; i++) {
-                    if ($i == "from" && (i + 1) <= NF) from_ip = $(i + 1)
-                    if ($i == "port" && (i + 1) <= NF && $(i + 1) == port) {
-                        if ((i + 2) > NF || ($(i + 2) == "proto" && $(i + 3) == "tcp")) {
-                            has_port = 1
-                        }
-                    }
+            $1 == "ufw" && $2 == "allow" {
+                is_out = 0; seen_to = 0; from_ip = ""; to_port = ""; proto = "any"
+                for (i = 3; i <= NF; i++) {
+                    if ($i == "comment") break
+                    if ($i == "out") { is_out = 1; break }
+                    if ($i == "to") { seen_to = 1; continue }
+                    if ($i == "from" && (i + 1) <= NF) { from_ip = $(i + 1); i++; continue }
+                    if (seen_to && $i == "port" && (i + 1) <= NF) { to_port = $(i + 1); i++; continue }
+                    if ($i == "proto" && (i + 1) <= NF) { proto = $(i + 1); i++; continue }
                 }
-                if (has_port && from_ip != "") {
+                if (!is_out && to_port == port && (proto == "any" || proto == "tcp") && from_ip != "" && from_ip != "any") {
                     print from_ip
                     exit
                 }
@@ -652,12 +985,12 @@ detect_panel_ip_from_ufw() {
     fi
 
     if [[ -n "$ip" ]] && validate_ip "$ip"; then
-        printf '%s' "$ip"
+        normalize_ip "$ip"
     fi
 }
 
 detect_existing_state() {
-    if [[ "$PORT_EXPLICIT" == false && ! -f "$CONFIG_FILE" ]]; then
+    if [[ "$PORT_EXPLICIT" == false && "$PORT_FROM_CONFIG" == false ]]; then
         local detected_port
         detected_port=$(detect_node_port_from_compose)
         [[ -n "$detected_port" ]] && REMNANODE_PORT="$detected_port"
@@ -670,12 +1003,26 @@ detect_existing_state() {
     fi
 }
 
-detect_ipv6_usable() {
+detect_ipv6_state() {
+    IPV6_CAPABLE=false
     IPV6_USABLE=false
+
     if [[ -f /proc/net/if_inet6 ]]; then
-        if ip -6 route show default 2>/dev/null | grep -F "default" >/dev/null; then
-            if ip -6 addr show scope global 2>/dev/null | grep -F "inet6" >/dev/null; then
-                IPV6_USABLE=true
+        local disabled="0"
+        if [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]]; then
+            disabled=$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo "0")
+        fi
+        if [[ "$disabled" == "0" ]]; then
+            if command -v ip6tables &>/dev/null && ip6tables -L -n &>/dev/null; then
+                IPV6_CAPABLE=true
+            fi
+        fi
+
+        if [[ "$IPV6_CAPABLE" == true ]]; then
+            if ip -6 route show default 2>/dev/null | grep -F "default" >/dev/null; then
+                if ip -6 addr show scope global 2>/dev/null | grep -F "inet6" >/dev/null; then
+                    IPV6_USABLE=true
+                fi
             fi
         fi
     fi
@@ -683,43 +1030,61 @@ detect_ipv6_usable() {
 
 detect_default_iface() {
     local iface=""
-    iface=$(ip -o -4 route show default 2>/dev/null | awk '
+    local virt_re='^(lo|warp|wg|awg|tun|tap|docker|br-|veth|tailscale|virbr|cni|flannel|zt)'
+
+    iface=$(ip -o -4 route show default 2>/dev/null | awk -v re="$virt_re" '
         {
             for (i = 1; i <= NF; i++) {
                 if ($i == "dev") {
                     d = $(i + 1)
-                    if (d !~ /^(lo|warp|wg|tun|tap|docker|br-|veth)/) {
-                        print d
-                        exit
-                    }
+                    if (d !~ re) { print d; exit }
                 }
             }
         }' || true)
+
     if [[ -z "$iface" ]]; then
-        iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
-    fi
-    if [[ -z "$iface" ]]; then
-        iface=$(ip -o -6 route show default 2>/dev/null | awk '
+        iface=$(ip route get 8.8.8.8 2>/dev/null | awk -v re="$virt_re" '
             {
                 for (i = 1; i <= NF; i++) {
                     if ($i == "dev") {
                         d = $(i + 1)
-                        if (d !~ /^(lo|warp|wg|tun|tap|docker|br-|veth)/) {
-                            print d
-                            exit
-                        }
+                        if (d !~ re) { print d; exit }
                     }
                 }
             }' || true)
     fi
+
+    if [[ -z "$iface" ]]; then
+        iface=$(ip -o -6 route show default 2>/dev/null | awk -v re="$virt_re" '
+            {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "dev") {
+                        d = $(i + 1)
+                        if (d !~ re) { print d; exit }
+                    }
+                }
+            }' || true)
+    fi
+
+    if [[ -z "$iface" ]]; then
+        iface=$(ip route get 8.8.8.8 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+    fi
+
+    if [[ -z "$iface" ]]; then
+        iface=$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)
+    fi
+
     printf '%s' "$iface"
 }
 
+# prompt_panel_ip [force_prompt=false] [auto_save=true]
 prompt_panel_ip() {
     local force_prompt="${1:-false}"
+    local auto_save="${2:-true}"
 
     if [[ -n "$PANEL_IP" && "$force_prompt" == false ]]; then
         if validate_ip "$PANEL_IP"; then
+            PANEL_IP=$(normalize_ip "$PANEL_IP")
             msg_ok "Using Panel IP: ${PANEL_IP}"
             return 0
         else
@@ -739,14 +1104,14 @@ prompt_panel_ip() {
     while true; do
         local input=""
         printf '\n'
-        read -rp " ${C_CYAN}▸${C_RESET} Enter Panel IP (IPv4 or IPv6)${default_hint}: " input </dev/tty || return 1
+        read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Enter Panel IP (IPv4 or IPv6)${default_hint}: " input </dev/tty || return 1
         input="${input//[[:space:]]/}"
         if [[ -z "$input" && -n "$PANEL_IP" ]]; then
             input="$PANEL_IP"
         fi
         if validate_ip "$input"; then
-            PANEL_IP="$input"
-            save_config
+            PANEL_IP=$(normalize_ip "$input")
+            [[ "$auto_save" == true ]] && save_config
             msg_ok "Panel IP set to ${PANEL_IP}"
             return 0
         fi
@@ -764,8 +1129,51 @@ install_docker_script() {
         trap 'rm -f "$tmp"' EXIT
         curl -fsSL --connect-timeout 15 --max-time 60 "https://get.docker.com" -o "$tmp" || exit 1
         [[ -s "$tmp" ]] || exit 1
+        sh -n "$tmp" || exit 1
         sh "$tmp"
     )
+}
+
+install_docker_compose_plugin_apt() {
+    local pkg=""
+    for pkg in docker-compose-plugin docker-compose-v2; do
+        if apt-cache show "$pkg" &>/dev/null; then
+            if apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends \
+                -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$pkg"; then
+                docker compose version &>/dev/null && return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+configure_docker_log_rotation() {
+    local daemon_json="/etc/docker/daemon.json"
+    [[ -f "$daemon_json" ]] && return 0
+
+    mkdir -p /etc/docker
+    cat > "$daemon_json" <<'EOF'
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+EOF
+    chmod 644 "$daemon_json" 2>/dev/null || true
+    return 0
+}
+
+wait_for_docker_daemon() {
+    local i
+    for (( i = 0; i < 30; i++ )); do
+        if docker info &>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
 }
 
 step_packages_and_docker() {
@@ -784,72 +1192,175 @@ step_packages_and_docker() {
         msg_info "Skipping system upgrade (--skip-upgrade)"
     fi
 
-    run_with_spinner fatal "Installing base utilities (ufw, curl, iproute2, nano, htop)" \
+    run_with_spinner fatal "Installing base utilities (ufw, curl, iproute2, nano, htop, cron)" \
         apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends \
-            ca-certificates curl gnupg ufw iproute2 procps nano htop || return 1
+            -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+            ca-certificates curl gnupg ufw iproute2 procps nano htop cron || return 1
 
+    # Complete global installation if curl was missing when quanteq started
+    if [[ ! -x "$SCRIPT_PATH" ]]; then
+        ensure_installed
+    fi
+
+    if is_systemd_running; then
+        systemctl enable --now cron >>"$LOG_FILE" 2>&1 || true
+    fi
+
+    local docker_was_missing=false
+    local compose_just_installed=false
     local need_docker=false
     if ! command -v docker &>/dev/null; then
+        docker_was_missing=true
         need_docker=true
     elif ! docker compose version &>/dev/null; then
         msg_warn "Docker found, but 'docker compose' v2 plugin is missing. Installing..."
-        need_docker=true
+        if run_with_spinner warn "Installing Docker Compose v2 plugin via APT" install_docker_compose_plugin_apt; then
+            compose_just_installed=true
+            msg_ok "Docker Compose v2 plugin installed"
+        else
+            need_docker=true
+        fi
+    fi
+
+    local created_daemon_json=false
+    if [[ ! -f /etc/docker/daemon.json ]]; then
+        configure_docker_log_rotation && created_daemon_json=true
     fi
 
     if [[ "$need_docker" == true ]]; then
         run_with_spinner fatal "Installing Docker Engine & Compose plugin" install_docker_script || return 1
-    else
+    elif [[ "$docker_was_missing" == false && "$compose_just_installed" == false ]]; then
         msg_ok "Docker Engine & Compose plugin already installed"
     fi
 
-    run_with_spinner warn "Enabling and starting Docker service" systemctl enable --now docker || true
+    if ! command -v docker &>/dev/null || ! docker compose version &>/dev/null; then
+        msg_err "Docker Engine or Docker Compose v2 plugin is still unavailable after installation (check ${LOG_FILE})."
+        return 1
+    fi
+
+    if is_systemd_running; then
+        run_with_spinner warn "Enabling and starting Docker service" systemctl enable --now docker || true
+        # Apply newly created log-rotation config immediately if no containers are running
+        if [[ "$created_daemon_json" == true ]] && wait_for_docker_daemon; then
+            if [[ -z "$(docker ps -q 2>/dev/null || true)" ]]; then
+                systemctl restart docker >>"$LOG_FILE" 2>&1 || true
+            fi
+        fi
+    fi
+
+    if ! wait_for_docker_daemon; then
+        msg_err "Docker daemon is not responding (check: systemctl status docker / ${LOG_FILE})."
+        return 1
+    fi
+    msg_ok "Docker daemon is running"
 }
 
 # ==============================================================================
 # Step 2: Firewall (UFW) & ICMP Rate-Limiting
 # ==============================================================================
+get_ufw_ipv6() {
+    [[ -f /etc/default/ufw ]] || { printf 'yes'; return 0; }
+    local val=""
+    val=$(awk -F'=' '
+        /^[[:space:]]*IPV6[[:space:]]*=/ {
+            rhs = $2
+            sub(/#.*/, "", rhs)
+            gsub(/[[:space:]"\047]/, "", rhs)
+            v = tolower(rhs)
+        }
+        END { print v }
+    ' /etc/default/ufw 2>/dev/null || true)
+    printf '%s' "${val:-yes}"
+}
+
 set_ufw_ipv6() {
     local value="$1"
     [[ -f /etc/default/ufw ]] || return 0
-    if grep -qE '^#?IPV6=' /etc/default/ufw; then
-        sed -i -E "s/^#?IPV6=.*/IPV6=${value}/" /etc/default/ufw
+    if grep -qE '^[[:space:]]*IPV6[[:space:]]*=' /etc/default/ufw; then
+        sed -i -E "s/^[[:space:]]*IPV6[[:space:]]*=.*/IPV6=${value}/" /etc/default/ufw
+    elif grep -qE '^[[:space:]]*#[[:space:]]*IPV6[[:space:]]*=' /etc/default/ufw; then
+        sed -i -E "0,/^[[:space:]]*#[[:space:]]*IPV6[[:space:]]*=.*/s//IPV6=${value}/" /etc/default/ufw
     else
         printf 'IPV6=%s\n' "$value" >> /etc/default/ufw
     fi
 }
 
+# Prevent UFW's /etc/ufw/sysctl.conf (which defaults to rp_filter=1) from reverting
+# loose reverse-path filtering on every 'ufw enable' / 'ufw reload' and breaking WARP (Table=off).
+ensure_ufw_rp_filter_loose() {
+    local ufw_sysctl="${1:-/etc/ufw/sysctl.conf}"
+    [[ -f "$ufw_sysctl" ]] || return 0
+
+    local tmp=""
+    make_temp tmp || return 1
+    awk '
+        /^[[:space:]]*net[\/.]ipv4[\/.]conf[\/.](default|all)[\/.]rp_filter[[:space:]]*=/ {
+            sub(/=[[:space:]]*[0-9]+/, "=2")
+        }
+        { print }
+    ' "$ufw_sysctl" > "$tmp"
+    cat "$tmp" > "$ufw_sysctl"
+    release_temp "$tmp"
+}
+
+is_ufw_active() {
+    command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -i "Status: active" >/dev/null
+}
+
 # Insert outgoing ICMP destination-unreachable rate-limit BEFORE conntrack RELATED,ESTABLISHED
 # (otherwise RELATED ICMP errors bypass the rate-limit rule completely).
+# For IPv4, exempt fragmentation-needed (Type 3 Code 4) so PMTU Discovery is never broken.
 configure_icmp_output_limit() {
     local rules_file="$1"
     local proto_marker="$2"
     local chain_prefix="$3"
     local icmp_type_match="$4"
+    local allow_pmtud="${5:-false}"
 
-    [[ -f "$rules_file" ]] || return 0
+    [[ -f "$rules_file" ]] || return 1
 
-    local header_comment="# --- ICMP unreachable rate-limit (${proto_marker}) ---"
+    local begin_mark="# --- BEGIN quanteq ICMP rate-limit (${proto_marker}) ---"
+    local end_mark="# --- END quanteq ICMP rate-limit (${proto_marker}) ---"
     local tmp_file=""
     make_temp tmp_file || return 1
 
-    # Strip any previous block (including misplaced legacy block at end of *filter) and
-    # insert cleanly right before "-A <chain_prefix> -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT".
-    awk -v header="$header_comment" -v chain="$chain_prefix" -v match_str="$icmp_type_match" \
-        -v limit="$ICMP_RATE_LIMIT" -v burst="$ICMP_RATE_BURST" '
+    awk -v begin_mark="$begin_mark" -v end_mark="$end_mark" \
+        -v chain="$chain_prefix" -v match_str="$icmp_type_match" \
+        -v limit="$ICMP_RATE_LIMIT" -v burst="$ICMP_RATE_BURST" \
+        -v allow_pmtud="$allow_pmtud" '
         function emit_rules() {
-            print header
+            print begin_mark
+            if (allow_pmtud == "true") {
+                print "-A " chain " -p icmp --icmp-type fragmentation-needed -j ACCEPT"
+            }
             print "-A " chain " " match_str " -m limit --limit " limit " --limit-burst " burst " -j ACCEPT"
             print "-A " chain " " match_str " -j DROP"
+            print end_mark
             print ""
         }
-        { lines[NR] = $0 }
+        {
+            sub(/\r$/, "")
+            lines[NR] = $0
+        }
         END {
-            # Pass 1: remove any existing managed block (incl. legacy "(icmp)"/"(icmpv6)" headers)
+            # Pass 1: remove any managed block (current BEGIN/END or legacy v2.0.x header)
             n = 0
+            in_managed = 0
             for (i = 1; i <= NR; i++) {
-                if (lines[i] == header || lines[i] ~ /^# --- ICMP unreachable rate-limit \([^)]+\) ---$/) {
+                if (lines[i] ~ /^# --- BEGIN quanteq ICMP rate-limit \([^)]+\) ---$/) {
+                    in_managed = 1
+                    continue
+                }
+                if (in_managed) {
+                    if (lines[i] ~ /^# --- END quanteq ICMP rate-limit \([^)]+\) ---$/) {
+                        in_managed = 0
+                        if (i < NR && lines[i + 1] == "") i++
+                    }
+                    continue
+                }
+                if (lines[i] ~ /^# --- ICMP unreachable rate-limit \([^)]+\) ---$/) {
                     i++
-                    while (i <= NR && lines[i] ~ ("^-A " chain " " match_str)) i++
+                    while (i <= NR && lines[i] ~ ("^-A " chain " ")) i++
                     if (i <= NR && lines[i] == "") i++
                     i--
                     continue
@@ -857,13 +1368,13 @@ configure_icmp_output_limit() {
                 cleaned[++n] = lines[i]
             }
 
-            # Check whether RELATED,ESTABLISHED exists for this output chain inside *filter
+            # Check whether RELATED,ESTABLISHED or ESTABLISHED,RELATED exists for this output chain inside *filter
             has_ct = 0
             in_filter = 0
             for (i = 1; i <= n; i++) {
-                if (cleaned[i] ~ /^\*filter$/) in_filter = 1
-                else if (cleaned[i] ~ /^COMMIT$/ && in_filter) in_filter = 0
-                else if (in_filter && cleaned[i] ~ ("^-A " chain "[[:space:]]+.*RELATED,ESTABLISHED")) {
+                if (cleaned[i] ~ /^\*filter[[:space:]]*$/) in_filter = 1
+                else if (cleaned[i] ~ /^COMMIT[[:space:]]*$/ && in_filter) in_filter = 0
+                else if (in_filter && cleaned[i] ~ ("^-A " chain "[[:space:]]+.*(RELATED,ESTABLISHED|ESTABLISHED,RELATED)")) {
                     has_ct = 1
                     break
                 }
@@ -873,17 +1384,17 @@ configure_icmp_output_limit() {
             in_filter = 0
             done = 0
             for (i = 1; i <= n; i++) {
-                if (cleaned[i] ~ /^\*filter$/) in_filter = 1
+                if (cleaned[i] ~ /^\*filter[[:space:]]*$/) in_filter = 1
                 if (in_filter && !done) {
-                    if (has_ct && cleaned[i] ~ ("^-A " chain "[[:space:]]+.*RELATED,ESTABLISHED")) {
+                    if (has_ct && cleaned[i] ~ ("^-A " chain "[[:space:]]+.*(RELATED,ESTABLISHED|ESTABLISHED,RELATED)")) {
                         emit_rules()
                         done = 1
-                    } else if (!has_ct && cleaned[i] ~ /^COMMIT$/) {
+                    } else if (!has_ct && cleaned[i] ~ /^COMMIT[[:space:]]*$/) {
                         emit_rules()
                         done = 1
                         in_filter = 0
                     }
-                } else if (cleaned[i] ~ /^COMMIT$/ && in_filter) {
+                } else if (cleaned[i] ~ /^COMMIT[[:space:]]*$/ && in_filter) {
                     in_filter = 0
                 }
                 print cleaned[i]
@@ -891,22 +1402,42 @@ configure_icmp_output_limit() {
         }
     ' "$rules_file" > "$tmp_file"
 
-    if grep -Fq "$header_comment" "$tmp_file"; then
+    if grep -Fq "$begin_mark" "$tmp_file"; then
+        # Preserve existing inode/ownership/permissions required by UFW
         cat "$tmp_file" > "$rules_file"
+        release_temp "$tmp_file"
+        return 0
     else
+        release_temp "$tmp_file"
         msg_warn "Could not locate *filter section in ${rules_file}; skipped ICMP rules."
+        return 1
     fi
 }
 
+# Check whether target port is protected (any active SSH port, 80, or 443)
+is_protected_port() {
+    local target="$1"
+    local ssh_ports="$2"
+    [[ "$target" == "80" || "$target" == "443" ]] && return 0
+    local sp
+    for sp in $ssh_ports; do
+        [[ "$target" == "$sp" ]] && return 0
+    done
+    return 1
+}
+
+# Delete incoming UFW rules for target_port (TCP or bare port), optionally preserving exact ALLOW IN rule from keep_ip
 delete_ufw_rules_for_port() {
     local target_port="$1"
-    # Never auto-delete rules for SSH, HTTP, or HTTPS
-    if [[ "$target_port" == "$SSH_PORT" || "$target_port" == "80" || "$target_port" == "443" ]]; then
+    local keep_ip="${2:-}"
+    local ssh_ports="${3:-$SSH_PORT}"
+
+    if is_protected_port "$target_port" "$ssh_ports"; then
         return 0
     fi
 
     local rule_nums
-    rule_nums=$(ufw status numbered 2>/dev/null | awk -v p_tcp="${target_port}/tcp" -v p_raw="${target_port}" '
+    rule_nums=$(ufw status numbered 2>/dev/null | awk -v p_tcp="${target_port}/tcp" -v p_raw="${target_port}" -v keep_ip="$keep_ip" '
         /^\[[[:space:]]*[0-9]+\]/ {
             line = $0
             sub(/^\[[[:space:]]*/, "", line)
@@ -914,16 +1445,121 @@ delete_ufw_rules_for_port() {
             sub(/\].*$/, "", num)
             rest = line
             sub(/^[0-9]+\][[:space:]]*/, "", rest)
-            split(rest, f, /[[:space:]]+/)
-            if (f[1] == p_tcp || f[1] == p_raw) {
+            n = split(rest, f, /[[:space:]]+/)
+            if (f[1] != p_tcp && f[1] != p_raw) next
+
+            is_out = 0; is_allow = 0; src = ""
+            for (i = 2; i <= n; i++) {
+                if (f[i] ~ /^#/) break
+                if (f[i] == "OUT" || f[i] == "FWD") { is_out = 1; break }
+                if (f[i] == "ALLOW") { is_allow = 1; continue }
+                if (f[i] == "DENY" || f[i] == "REJECT" || f[i] == "LIMIT") continue
+                if (f[i] == "IN" || f[i] == "(v6)") continue
+                if (f[i] == "on") { i++; continue }
+                if (src == "") { src = f[i]; break }
+            }
+            if (is_out) next
+            if (keep_ip != "" && f[1] == p_tcp && is_allow && tolower(src) == tolower(keep_ip)) {
+                next
+            }
+            print num
+        }' | sort -rn || true)
+
+    if [[ -n "$rule_nums" ]]; then
+        local num
+        while IFS= read -r num; do
+            if [[ "$num" =~ ^[0-9]+$ ]]; then
+                ufw --force delete "$num" >>"$LOG_FILE" 2>&1 || true
+            fi
+        done <<<"$rule_nums"
+    fi
+}
+
+# Remove all incoming 443/udp ALLOW rules (and bare 443 Anywhere rules once public 443/tcp Anywhere is confirmed present)
+delete_ufw_udp_443() {
+    ufw --force delete allow 443/udp >>"$LOG_FILE" 2>&1 || true
+
+    local has_public_443_tcp_v4=false
+    local has_public_443_tcp_v6=false
+    local ufw_st=""
+    ufw_st=$(ufw status 2>/dev/null || true)
+
+    if awk '
+        $1 == "443/tcp" {
+            is_v6 = 0; is_allow = 0; is_out = 0; is_if = 0; src = ""
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                if ($i == "(v6)") { is_v6 = 1; continue }
+                if ($i == "OUT" || $i == "FWD") { is_out = 1; break }
+                if ($i == "ALLOW") { is_allow = 1; continue }
+                if ($i == "DENY" || $i == "REJECT" || $i == "LIMIT") { is_allow = 0; break }
+                if ($i == "IN") continue
+                if ($i == "on") { is_if = 1; i++; continue }
+                if (is_allow && src == "") { src = $i; break }
+            }
+            if (!is_v6 && !is_out && !is_if && is_allow && src == "Anywhere") found = 1
+        }
+        END { exit !found }
+    ' <<<"$ufw_st"; then
+        has_public_443_tcp_v4=true
+    fi
+
+    if awk '
+        $1 == "443/tcp" {
+            is_v6 = 0; is_allow = 0; is_out = 0; is_if = 0; src = ""
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                if ($i == "(v6)") { is_v6 = 1; continue }
+                if ($i == "OUT" || $i == "FWD") { is_out = 1; break }
+                if ($i == "ALLOW") { is_allow = 1; continue }
+                if ($i == "DENY" || $i == "REJECT" || $i == "LIMIT") { is_allow = 0; break }
+                if ($i == "IN") continue
+                if ($i == "on") { is_if = 1; i++; continue }
+                if (is_allow && src == "") { src = $i; break }
+            }
+            if (is_v6 && !is_out && !is_if && is_allow && (src == "Anywhere" || src == "Anywhere(v6)")) found = 1
+        }
+        END { exit !found }
+    ' <<<"$ufw_st"; then
+        has_public_443_tcp_v6=true
+    fi
+
+    local rule_nums
+    rule_nums=$(ufw status numbered 2>/dev/null | awk -v has_v4="$has_public_443_tcp_v4" -v has_v6="$has_public_443_tcp_v6" '
+        /^\[[[:space:]]*[0-9]+\]/ {
+            line = $0
+            sub(/^\[[[:space:]]*/, "", line)
+            num = line
+            sub(/\].*$/, "", num)
+            rest = line
+            sub(/^[0-9]+\][[:space:]]*/, "", rest)
+            n = split(rest, f, /[[:space:]]+/)
+
+            is_v6 = 0; is_out = 0; is_allow = 0; src = ""
+            for (i = 2; i <= n; i++) {
+                if (f[i] ~ /^#/) break
+                if (f[i] == "(v6)") { is_v6 = 1; continue }
+                if (f[i] == "OUT" || f[i] == "FWD") { is_out = 1; break }
+                if (f[i] == "ALLOW") { is_allow = 1; continue }
+                if (f[i] == "IN") continue
+                if (f[i] == "on") { i++; continue }
+                if (src == "") { src = f[i]; break }
+            }
+            if (is_out || !is_allow) next
+            if (f[1] == "443/udp") {
                 print num
+            } else if (f[1] == "443" && (src == "Anywhere" || src == "Anywhere(v6)")) {
+                if (!is_v6 && has_v4 == "true") print num
+                else if (is_v6 && has_v6 == "true") print num
             }
         }' | sort -rn || true)
 
     if [[ -n "$rule_nums" ]]; then
         local num
-        while read -r num; do
-            [[ "$num" =~ ^[0-9]+$ ]] && ufw --force delete "$num" >>"$LOG_FILE" 2>&1 || true
+        while IFS= read -r num; do
+            if [[ "$num" =~ ^[0-9]+$ ]]; then
+                ufw --force delete "$num" >>"$LOG_FILE" 2>&1 || true
+            fi
         done <<<"$rule_nums"
     fi
 }
@@ -937,106 +1573,290 @@ step_firewall() {
         return 1
     fi
 
-    mkdir -p "$LOG_DIR"
-    prompt_panel_ip false || return 1
-    detect_ipv6_usable
+    ensure_log_file
+    prompt_panel_ip false false || return 1
+    detect_ipv6_state
 
-    # Always detect live SSH port to prevent lockout if SSH port changed since last run
-    SSH_PORT=$(detect_ssh_port)
+    # Always detect ALL live SSH ports to prevent lockout (including Ubuntu 24.04 ssh.socket)
+    local all_ssh_ports
+    all_ssh_ports=$(detect_all_ssh_ports)
+    SSH_PORT="${all_ssh_ports%% *}"
 
-    if [[ "$REMNANODE_PORT" == "$SSH_PORT" ]]; then
-        msg_err "RemnaNode port (${REMNANODE_PORT}) conflicts with active SSH port (${SSH_PORT}). Choose a different node port."
-        return 1
-    fi
+    local sp
+    for sp in $all_ssh_ports; do
+        if [[ "$REMNANODE_PORT" == "$sp" ]]; then
+            msg_err "RemnaNode port (${REMNANODE_PORT}) conflicts with active SSH port (${sp}). Choose a different node port."
+            return 1
+        fi
+    done
+
     if [[ "$REMNANODE_PORT" == "80" || "$REMNANODE_PORT" == "443" ]]; then
         msg_warn "RemnaNode port (${REMNANODE_PORT}) overlaps with public port ${REMNANODE_PORT}/tcp (public allow rule will be preserved)."
     fi
 
-    if is_ipv6 "$PANEL_IP" && [[ "$IPV6_USABLE" == false ]]; then
-        msg_warn "Panel IP is IPv6 (${PANEL_IP}), but IPv6 appears unavailable on this VPS. Enabling UFW IPv6 anyway."
-        set_ufw_ipv6 "yes"
-    elif [[ "$IPV6_USABLE" == true ]]; then
-        set_ufw_ipv6 "yes"
-        msg_ok "IPv6 connectivity detected — enabled in UFW"
+    # Determine safe UFW IPv6 mode: keep IPV6=yes whenever kernel IPv6 + ip6tables are active
+    # so ip6tables is never left open (policy ACCEPT); disable only when kernel IPv6 is unavailable.
+    local old_ufw_ipv6 desired_ufw_ipv6
+    old_ufw_ipv6=$(get_ufw_ipv6)
+
+    if is_ipv6 "$PANEL_IP" && [[ "$IPV6_CAPABLE" == false ]]; then
+        msg_err "Panel IP is IPv6 (${PANEL_IP}), but IPv6 / ip6tables is disabled or unavailable on this VPS kernel."
+        return 1
+    fi
+
+    if [[ "$IPV6_CAPABLE" == true ]]; then
+        desired_ufw_ipv6="yes"
+        if [[ "$IPV6_USABLE" == true ]]; then
+            msg_ok "IPv6 connectivity detected — enabled in UFW"
+        else
+            msg_info "Kernel IPv6 is active (no global route yet) — keeping IPv6 enabled in UFW for protection"
+        fi
     else
-        set_ufw_ipv6 "no"
-        msg_info "No usable IPv6 detected — disabled in UFW"
+        desired_ufw_ipv6="no"
+        msg_info "Kernel IPv6 / ip6tables unavailable — disabled in UFW"
     fi
 
-    configure_icmp_output_limit "/etc/ufw/before.rules" "IPv4" "ufw-before-output" "-p icmp --icmp-type destination-unreachable"
-    if [[ "$IPV6_USABLE" == true ]] || is_ipv6 "$PANEL_IP"; then
-        configure_icmp_output_limit "/etc/ufw/before6.rules" "IPv6" "ufw6-before-output" "-p icmpv6 --icmpv6-type destination-unreachable"
+    local was_active=false
+    is_ufw_active && was_active=true
+
+    local ipv6_changed=false
+    [[ "$old_ufw_ipv6" != "$desired_ufw_ipv6" ]] && ipv6_changed=true
+
+    # Back up before*.rules so any UFW syntax/reload failure rolls back cleanly
+    local bak_v4="" bak_v6=""
+    if [[ -f /etc/ufw/before.rules ]]; then
+        make_temp bak_v4 && cp -p /etc/ufw/before.rules "$bak_v4"
     fi
-    msg_ok "Configured outgoing ICMP destination-unreachable rate-limiting (${ICMP_RATE_LIMIT})"
-
-    ufw default deny incoming >>"$LOG_FILE" 2>&1 || true
-    ufw default allow outgoing >>"$LOG_FILE" 2>&1 || true
-
-    # Always allow detected SSH port before enabling UFW to prevent lockout
-    ufw allow "${SSH_PORT}/tcp" >>"$LOG_FILE" 2>&1 || {
-        msg_err "Failed to allow SSH port ${SSH_PORT}/tcp in UFW. Aborting UFW changes!"
-        return 1
-    }
-    if [[ "$SSH_PORT" != "22" ]]; then
-        msg_warn "Detected custom SSH port ${SSH_PORT}/tcp — allowed in UFW to prevent lockout"
+    if [[ -f /etc/ufw/before6.rules ]]; then
+        make_temp bak_v6 && cp -p /etc/ufw/before6.rules "$bak_v6"
     fi
 
-    ufw allow 80/tcp >>"$LOG_FILE" 2>&1 || true
-    ufw allow 443/tcp >>"$LOG_FILE" 2>&1 || true
-
-    if [[ "$CLOSE_UDP_443" == true ]]; then
-        ufw --force delete allow 443/udp >>"$LOG_FILE" 2>&1 || true
-    fi
-
-    ufw --force enable >>"$LOG_FILE" 2>&1 || {
-        msg_err "Failed to enable UFW (check ${LOG_FILE})."
-        return 1
+    _restore_before_rules() {
+        [[ -n "$bak_v4" && -f "$bak_v4" && -f /etc/ufw/before.rules ]] && cat "$bak_v4" > /etc/ufw/before.rules
+        [[ -n "$bak_v6" && -f "$bak_v6" && -f /etc/ufw/before6.rules ]] && cat "$bak_v6" > /etc/ufw/before6.rules
     }
 
-    # Clean up stale rules for old node port (when changed) and current node port
-    if [[ -n "$old_node_port" && "$old_node_port" != "$REMNANODE_PORT" ]]; then
-        delete_ufw_rules_for_port "$old_node_port"
-    fi
-    delete_ufw_rules_for_port "$REMNANODE_PORT"
+    _rollback_ufw_all() {
+        _restore_before_rules
+        set_ufw_ipv6 "$old_ufw_ipv6"
+    }
 
+    _cleanup_ufw_helpers() {
+        release_temp "$bak_v4"
+        release_temp "$bak_v6"
+        unset -f _restore_before_rules _rollback_ufw_all _cleanup_ufw_helpers 2>/dev/null || true
+    }
+
+    # Ensure /etc/ufw/sysctl.conf uses loose rp_filter=2 so UFW never breaks WARP (Table=off)
+    ensure_ufw_rp_filter_loose || true
+
+    # Changing IPV6= in /etc/default/ufw requires disable -> enable (ufw reload does NOT apply it)
+    if [[ "$was_active" == true && "$ipv6_changed" == true ]]; then
+        msg_info "UFW IPv6 mode changed (${old_ufw_ipv6} -> ${desired_ufw_ipv6}) — cycling UFW to apply"
+        ufw --force disable >>"$LOG_FILE" 2>&1 || true
+    fi
+
+    set_ufw_ipv6 "$desired_ufw_ipv6"
+
+    local icmp_ok=true
+    if ! configure_icmp_output_limit "/etc/ufw/before.rules" "IPv4" "ufw-before-output" "-p icmp --icmp-type destination-unreachable" "true"; then
+        icmp_ok=false
+    fi
+    if [[ "$desired_ufw_ipv6" == "yes" && -f /etc/ufw/before6.rules ]]; then
+        if ! configure_icmp_output_limit "/etc/ufw/before6.rules" "IPv6" "ufw6-before-output" "-p icmpv6 --icmpv6-type destination-unreachable" "false"; then
+            icmp_ok=false
+        fi
+    fi
+
+    if [[ "$icmp_ok" == true ]]; then
+        msg_ok "Configured outgoing ICMP unreachable rate-limiting (${ICMP_RATE_LIMIT}, IPv4 PMTUD preserved)"
+    else
+        msg_warn "ICMP rate-limiting was only partially applied (check ${LOG_FILE})."
+    fi
+
+    if ! ufw default deny incoming >>"$LOG_FILE" 2>&1 || ! ufw default allow outgoing >>"$LOG_FILE" 2>&1; then
+        msg_err "Failed to configure default UFW policies (check ${LOG_FILE}). Rolling back!"
+        _rollback_ufw_all
+        if [[ "$was_active" == true ]]; then
+            ufw --force enable >>"$LOG_FILE" 2>&1 || true
+        fi
+        _cleanup_ufw_helpers
+        return 1
+    fi
+
+    # Always allow EVERY detected SSH port before enabling UFW to prevent lockout
+    for sp in $all_ssh_ports; do
+        if ! ufw allow "${sp}/tcp" >>"$LOG_FILE" 2>&1; then
+            msg_err "Failed to allow SSH port ${sp}/tcp in UFW. Rolling back!"
+            _rollback_ufw_all
+            if [[ "$was_active" == true ]]; then
+                ufw --force enable >>"$LOG_FILE" 2>&1 || true
+            fi
+            _cleanup_ufw_helpers
+            return 1
+        fi
+        if [[ "$sp" != "22" ]]; then
+            msg_warn "Detected custom SSH port ${sp}/tcp — allowed in UFW to prevent lockout"
+        fi
+    done
+
+    if ! ufw allow 80/tcp >>"$LOG_FILE" 2>&1 || ! ufw allow 443/tcp >>"$LOG_FILE" 2>&1; then
+        msg_err "Failed to allow public ports 80/tcp or 443/tcp in UFW (check ${LOG_FILE}). Rolling back!"
+        _rollback_ufw_all
+        if [[ "$was_active" == true ]]; then
+            ufw --force enable >>"$LOG_FILE" 2>&1 || true
+        fi
+        _cleanup_ufw_helpers
+        return 1
+    fi
+
+    # Zero-downtime update: add the NEW Panel IP rule BEFORE deleting any old rule!
     if ! ufw allow from "$PANEL_IP" to any port "$REMNANODE_PORT" proto tcp >>"$LOG_FILE" 2>&1; then
         msg_err "Failed to add UFW rule for Panel IP ${PANEL_IP} -> ${REMNANODE_PORT}/tcp (check ${LOG_FILE})."
+        _rollback_ufw_all
+        if [[ "$was_active" == true ]]; then
+            ufw --force enable >>"$LOG_FILE" 2>&1 || true
+        fi
+        _cleanup_ufw_helpers
         return 1
     fi
 
+    # Enable UFW (if previously inactive or cycled for IPv6 change)
+    if [[ "$was_active" == false || "$ipv6_changed" == true ]]; then
+        if ! ufw --force enable >>"$LOG_FILE" 2>&1; then
+            msg_warn "UFW enable failed with custom ICMP rules — restoring previous before*.rules and retrying..."
+            _restore_before_rules
+            if ufw --force enable >>"$LOG_FILE" 2>&1; then
+                msg_warn "UFW enabled without ICMP rate-limit (kernel may lack xt_limit module; check ${LOG_FILE})."
+            else
+                msg_err "Failed to enable UFW even after restoring before*.rules. Last log lines:"
+                tail -n 15 "$LOG_FILE" >&2 || true
+                _rollback_ufw_all
+                if [[ "$was_active" == true ]]; then
+                    ufw --force enable >>"$LOG_FILE" 2>&1 || true
+                fi
+                _cleanup_ufw_helpers
+                return 1
+            fi
+        fi
+    fi
+
+    if is_systemd_running; then
+        systemctl enable ufw >>"$LOG_FILE" 2>&1 || true
+    fi
+
+    # Now UFW is guaranteed active and new Panel rule exists: clean up stale rules safely
+    if [[ -n "$old_node_port" && "$old_node_port" != "$REMNANODE_PORT" ]]; then
+        delete_ufw_rules_for_port "$old_node_port" "" "$all_ssh_ports"
+    fi
+    delete_ufw_rules_for_port "$REMNANODE_PORT" "$PANEL_IP" "$all_ssh_ports"
+    # Idempotent safety re-add in case canonical formatting differed
+    ufw allow from "$PANEL_IP" to any port "$REMNANODE_PORT" proto tcp >>"$LOG_FILE" 2>&1 || true
+
+    if [[ "$CLOSE_UDP_443" == true ]]; then
+        delete_ufw_udp_443
+    fi
+
+    # Reload UFW to apply before*.rules if UFW remained continuously active
+    if [[ "$was_active" == true && "$ipv6_changed" == false ]]; then
+        if ! run_with_spinner err "Reloading UFW rules" ufw reload; then
+            msg_warn "UFW reload failed with custom ICMP rules — restoring previous before*.rules and retrying..."
+            _restore_before_rules
+            if ufw reload >>"$LOG_FILE" 2>&1; then
+                msg_warn "UFW reloaded without ICMP rate-limit (kernel may lack xt_limit module; check ${LOG_FILE})."
+            else
+                msg_err "UFW reload failed even after restoring before*.rules (check ${LOG_FILE})."
+                _cleanup_ufw_helpers
+                return 1
+            fi
+        fi
+    fi
+
+    _cleanup_ufw_helpers
+
     save_config
-    run_with_spinner warn "Reloading UFW rules" ufw reload || true
-    msg_ok "Allowed SSH (${SSH_PORT}/tcp), 80/tcp, 443/tcp and restricted ${REMNANODE_PORT}/tcp to ${PANEL_IP}"
+    local ssh_display="${all_ssh_ports// /, }"
+    msg_ok "Allowed SSH (${ssh_display}/tcp), 80/tcp, 443/tcp and restricted ${REMNANODE_PORT}/tcp to ${PANEL_IP}"
 }
 
 # ==============================================================================
-# Step 3: BBR, Sysctl, Conntrack & System Limits
+# Step 3: BBR, FQ, Sysctl, Conntrack & System Limits
 # ==============================================================================
 cleanup_legacy_sysctl_conf() {
-    [[ -f /etc/sysctl.conf ]] || return 0
-    local start_mark="# --- BBR & Network Tweaks ---"
-    local end_mark="net.ipv4.icmp_ratemask = 6160"
+    if [[ -f /etc/sysctl.conf ]]; then
+        local start_mark="# --- BBR & Network Tweaks ---"
+        local end_mark="net.ipv4.icmp_ratemask = 6160"
 
-    if grep -Fq "$start_mark" /etc/sysctl.conf && grep -Fq "$end_mark" /etc/sysctl.conf; then
-        local tmp=""
-        make_temp tmp || return 0
-        if awk -v s="$start_mark" -v e="$end_mark" '
-            !closed && index($0, s) { skip = 1; seen = 1; next }
-            skip && index($0, e) { skip = 0; closed = 1; next }
-            !skip { print }
-            END { exit (seen && closed && !skip) ? 0 : 1 }
-        ' /etc/sysctl.conf > "$tmp"; then
-            cat "$tmp" > /etc/sysctl.conf
-            msg_info "Cleaned up legacy network tweaks from /etc/sysctl.conf"
+        if grep -Fq "$start_mark" /etc/sysctl.conf && grep -Fq "$end_mark" /etc/sysctl.conf; then
+            local tmp=""
+            if make_temp tmp; then
+                if awk -v s="$start_mark" -v e="$end_mark" '
+                    !closed && index($0, s) { skip = 1; seen = 1; next }
+                    skip && index($0, e) { skip = 0; closed = 1; next }
+                    !skip { print }
+                    END { exit (seen && closed && !skip) ? 0 : 1 }
+                ' /etc/sysctl.conf > "$tmp"; then
+                    cat "$tmp" > /etc/sysctl.conf
+                    msg_info "Cleaned up legacy network tweaks from /etc/sysctl.conf"
+                fi
+                release_temp "$tmp"
+            fi
         fi
+    fi
+
+    # Migrate old /etc/sysctl.d/99-network-tune.conf (sorted before 99-sysctl.conf) if managed by quanteq
+    if [[ -f "$LEGACY_SYSCTL_D" ]] && head -n 3 "$LEGACY_SYSCTL_D" 2>/dev/null | grep -F "# Managed by ${SCRIPT_NAME}" >/dev/null; then
+        rm -f -- "$LEGACY_SYSCTL_D"
+        msg_info "Migrated sysctl config from ${LEGACY_SYSCTL_D} to ${SYSCTL_CONF}"
+    fi
+}
+
+get_iface_live_qdisc() {
+    local iface="${1:-}"
+    if [[ -z "$iface" ]] || ! command -v tc &>/dev/null; then
+        printf 'n/a'
+        return 0
+    fi
+    local out
+    out=$(tc qdisc show dev "$iface" 2>/dev/null || true)
+    [[ -n "$out" ]] || { printf 'n/a'; return 0; }
+
+    local root_q leaf_q
+    root_q=$(awk '$1 == "qdisc" && /(^|[[:space:]])root([[:space:]]|$)/ { print $2; exit }' <<<"$out")
+    if [[ "$root_q" == "mq" ]]; then
+        leaf_q=$(awk '$1 == "qdisc" && /(^|[[:space:]])parent[[:space:]]/ { print $2; exit }' <<<"$out")
+        printf '%s' "${root_q}(${leaf_q:-unknown})"
+    else
+        printf '%s' "${root_q:-n/a}"
+    fi
+}
+
+apply_iface_qdisc_now() {
+    local iface="$1"
+    [[ -n "$iface" && "$iface" =~ ^[a-zA-Z0-9._-]+$ ]] || return 0
+    if command -v ip &>/dev/null; then
+        ip link set dev "$iface" txqueuelen 4096 2>/dev/null || true
+    fi
+    command -v tc &>/dev/null || return 0
+
+    if tc qdisc replace dev "$iface" root mq 2>/dev/null; then
+        local h
+        while IFS= read -r h; do
+            if [[ -n "$h" ]]; then
+                tc qdisc replace dev "$iface" parent "$h" fq 2>/dev/null || true
+            fi
+        done < <(tc qdisc show dev "$iface" 2>/dev/null | awk '$1~/^qdisc$/ && $2!~/^(mq|fq)$/ { for (i = 3; i <= NF; i++) if ($i ~ /^parent$/) { print $(i + 1); break } }' || true)
+    else
+        tc qdisc replace dev "$iface" root fq 2>/dev/null || true
     fi
 }
 
 step_sysctl_and_limits() {
-    msg_section "3/5 · BBR, Sysctl, Conntrack & Limits"
+    msg_section "3/5 · BBR, FQ, Sysctl, Conntrack & Limits"
 
-    mkdir -p "$LOG_DIR"
+    ensure_log_file
     cleanup_legacy_sysctl_conf
+    ensure_ufw_rp_filter_loose || true
 
     local total_ram_mb max_buf def_buf conntrack_max conntrack_buckets
     total_ram_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || true)
@@ -1061,18 +1881,25 @@ step_sysctl_and_limits() {
 
     modprobe nf_conntrack 2>/dev/null || true
     modprobe tcp_bbr 2>/dev/null || true
+    modprobe sch_fq 2>/dev/null || true
 
     mkdir -p /etc/modules-load.d /etc/modprobe.d /etc/sysctl.d
     cat > /etc/modules-load.d/99-quanteq-net.conf <<EOF
 nf_conntrack
 tcp_bbr
+sch_fq
 EOF
 
     cat > /etc/modprobe.d/99-quanteq-conntrack.conf <<EOF
 options nf_conntrack hashsize=${conntrack_buckets}
 EOF
 
-    cat > /etc/sysctl.d/99-network-tune.conf <<EOF
+    # Resize conntrack hash table BEFORE applying nf_conntrack_max via sysctl
+    if [[ -w /sys/module/nf_conntrack/parameters/hashsize ]]; then
+        printf '%s\n' "$conntrack_buckets" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+    fi
+
+    cat > "$SYSCTL_CONF" <<EOF
 # Managed by ${SCRIPT_NAME} v${SCRIPT_VERSION}
 # Server RAM: ${total_ram_mb} MB | Conntrack: ${conntrack_max} | Max Buffer: ${max_buf}
 
@@ -1111,6 +1938,10 @@ net.ipv4.tcp_fastopen = 0
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_rfc1337 = 1
 
+# --- Reverse-Path Filtering (loose mode required for WARP / WireGuard Table=off) ---
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.conf.all.rp_filter = 2
+
 # --- Conntrack ---
 net.netfilter.nf_conntrack_max = ${conntrack_max}
 net.netfilter.nf_conntrack_tcp_timeout_established = 1800
@@ -1120,9 +1951,10 @@ net.netfilter.nf_conntrack_tcp_timeout_close_wait = 30
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 
-# --- ICMP (6160: keep default rate-limits except Dest-Unreach handled by UFW) ---
+# --- ICMP (6168: keep kernel fallback rate-limit alongside UFW's tighter 5/s Dest-Unreach rule) ---
 net.ipv4.icmp_ratelimit = 100
-net.ipv4.icmp_ratemask = 6160
+net.ipv4.icmp_ratemask = 6168
+net.ipv6.icmp.ratelimit = 100
 
 # --- File Descriptors & VM ---
 fs.file-max = 2097152
@@ -1130,24 +1962,29 @@ vm.swappiness = 10
 EOF
 
     sysctl -e --system >>"$LOG_FILE" 2>&1 || true
+    # Apply our file explicitly last so /etc/sysctl.conf cannot override BBR/qdisc under procps
+    sysctl -e -p "$SYSCTL_CONF" >>"$LOG_FILE" 2>&1 || true
 
-    if [[ -w /sys/module/nf_conntrack/parameters/hashsize ]]; then
-        printf '%s\n' "$conntrack_buckets" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
+    if [[ -f /etc/sysctl.conf ]] && grep -E '^[[:space:]]*(net\.ipv4\.tcp_congestion_control|net\.core\.default_qdisc)[[:space:]]*=' /etc/sysctl.conf >/dev/null 2>&1; then
+        msg_warn "Found overriding BBR/qdisc entries in /etc/sysctl.conf (handled by ${SYSCTL_CONF}, consider cleaning /etc/sysctl.conf)."
     fi
 
     local default_iface
     default_iface=$(detect_default_iface)
 
-    local bin_modprobe bin_sysctl bin_ip bin_tc
+    local bin_modprobe bin_sysctl bin_ip bin_tc bin_awk bin_xargs
     bin_modprobe=$(command -v modprobe || echo /sbin/modprobe)
     bin_sysctl=$(command -v sysctl || echo /sbin/sysctl)
     bin_ip=$(command -v ip || echo /sbin/ip)
     bin_tc=$(command -v tc || echo /sbin/tc)
+    bin_awk=$(command -v awk || echo /usr/bin/awk)
+    bin_xargs=$(command -v xargs || echo /usr/bin/xargs)
 
-    cat > /etc/systemd/system/network-tune-persist.service <<EOF
+    if is_systemd_running; then
+        cat > /etc/systemd/system/network-tune-persist.service <<EOF
 [Unit]
-Description=Apply persistent network tuning (BBR, Conntrack, qdisc)
-After=network-online.target
+Description=Apply persistent network tuning (BBR, FQ, Conntrack, qdisc)
+After=network-online.target ufw.service
 Wants=network-online.target
 
 [Service]
@@ -1155,25 +1992,32 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=-${bin_modprobe} nf_conntrack
 ExecStart=-${bin_modprobe} tcp_bbr
-ExecStart=-${bin_sysctl} -e --system
+ExecStart=-${bin_modprobe} sch_fq
 ExecStart=-/bin/sh -c '[ -w /sys/module/nf_conntrack/parameters/hashsize ] && echo ${conntrack_buckets} > /sys/module/nf_conntrack/parameters/hashsize || true'
+ExecStart=-${bin_sysctl} -e --system
+ExecStart=-${bin_sysctl} -e -p ${SYSCTL_CONF}
 EOF
 
-    if [[ -n "$default_iface" && "$default_iface" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-        cat >> /etc/systemd/system/network-tune-persist.service <<EOF
+        if [[ -n "$default_iface" && "$default_iface" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            cat >> /etc/systemd/system/network-tune-persist.service <<EOF
 ExecStart=-${bin_ip} link set dev ${default_iface} txqueuelen 4096
-ExecStart=-/bin/sh -c '${bin_tc} qdisc replace dev ${default_iface} root mq 2>/dev/null || ${bin_tc} qdisc replace dev ${default_iface} root fq || true'
+ExecStart=-/bin/sh -c "if ${bin_tc} qdisc replace dev ${default_iface} root mq 2>/dev/null; then ${bin_tc} qdisc show dev ${default_iface} 2>/dev/null | ${bin_awk} '\$1~/^qdisc\$/ && \$2!~/^(mq|fq)\$/ {for(i=3;i<=NF;i++) if(\$i~/^parent\$/) {print \$(i+1); break}}' | ${bin_xargs} -r -n1 -I{} ${bin_tc} qdisc replace dev ${default_iface} parent {} fq 2>/dev/null || true; else ${bin_tc} qdisc replace dev ${default_iface} root fq 2>/dev/null || true; fi"
 EOF
-    fi
+        fi
 
-    cat >> /etc/systemd/system/network-tune-persist.service <<EOF
+        cat >> /etc/systemd/system/network-tune-persist.service <<EOF
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-    systemctl daemon-reload >>"$LOG_FILE" 2>&1 || true
-    systemctl enable --now network-tune-persist.service >>"$LOG_FILE" 2>&1 || true
+        systemctl daemon-reload >>"$LOG_FILE" 2>&1 || true
+        systemctl enable network-tune-persist.service >>"$LOG_FILE" 2>&1 || true
+        # Always restart (not enable --now) so RemainAfterExit=yes units re-apply updated settings!
+        systemctl restart network-tune-persist.service >>"$LOG_FILE" 2>&1 || true
+    else
+        apply_iface_qdisc_now "$default_iface"
+    fi
 
     # File descriptor limits
     mkdir -p /etc/security/limits.d /etc/systemd/system.conf.d
@@ -1184,44 +2028,89 @@ root soft nofile 1048576
 root hard nofile 1048576
 EOF
 
-    cat > /etc/systemd/system.conf.d/limits.conf <<EOF
+    # Migrate legacy generic limits.conf only if it matches quanteq's previous exact drop-in
+    if [[ -f "$LEGACY_SYSTEMD_LIMITS_CONF" ]] && [[ "$(tr -d '\r\n ' < "$LEGACY_SYSTEMD_LIMITS_CONF" 2>/dev/null)" == "[Manager]DefaultLimitNOFILE=1024:1048576" ]]; then
+        rm -f -- "$LEGACY_SYSTEMD_LIMITS_CONF"
+    fi
+
+    cat > "$SYSTEMD_LIMITS_CONF" <<EOF
+# Managed by ${SCRIPT_NAME}
 [Manager]
 DefaultLimitNOFILE=1024:1048576
 EOF
 
-    systemctl daemon-reexec >>"$LOG_FILE" 2>&1 || true
+    if is_systemd_running; then
+        systemctl daemon-reexec >>"$LOG_FILE" 2>&1 || true
+    fi
 
-    local active_cc
+    local active_cc active_qdisc live_qdisc
     active_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    if [[ "$active_cc" == "bbr" ]]; then
-        msg_ok "Applied sysctl & limits (RAM: ${total_ram_mb}MB | CC: ${active_cc} | Iface: ${default_iface:-none})"
+    active_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    live_qdisc=$(get_iface_live_qdisc "$default_iface")
+
+    if [[ "$active_cc" == "bbr" && "$active_qdisc" == "fq" ]]; then
+        msg_ok "Applied sysctl & limits (RAM: ${total_ram_mb}MB | CC: ${active_cc} | qdisc: ${live_qdisc} | Iface: ${default_iface:-none})"
     else
-        msg_warn "Applied sysctl & limits, but BBR is not active (CC: ${active_cc} | RAM: ${total_ram_mb}MB | Iface: ${default_iface:-none})"
+        msg_warn "Applied sysctl & limits, but BBR/FQ incomplete (CC: ${active_cc} | default_qdisc: ${active_qdisc} | live: ${live_qdisc} | Iface: ${default_iface:-none})"
     fi
 }
 
 # ==============================================================================
-# Step 4: Cloudflare WARP
+# Step 4: Cloudflare WARP (distillium/warp-native)
 # ==============================================================================
 is_warp_active() {
-    ip link show warp &>/dev/null \
-        || systemctl is-active --quiet warp-svc 2>/dev/null \
-        || systemctl is-active --quiet wg-quick@warp 2>/dev/null
+    # Check actual live UP state of the WireGuard warp interface (wg-quick@warp systemd
+    # unit is RemainAfterExit=yes and can falsely report 'active' when warp link is down)
+    if ip link show dev warp 2>/dev/null | grep -E '<[^>]*UP[^>]*>' >/dev/null; then
+        return 0
+    fi
+    if systemctl is-active --quiet warp-svc 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+is_warp_installed() {
+    [[ -f /etc/wireguard/warp.conf || -d /opt/warp-native || -x /usr/local/bin/warp ]] \
+        || (is_systemd_running && systemctl list-unit-files warp-svc.service 2>/dev/null | grep -F "warp-svc.service" >/dev/null)
 }
 
 install_warp_runner() {
+    local warp_license="${1:-}"
+    (
+        local tmp in_tmp
+        tmp=$(mktemp) || exit 1
+        in_tmp=$(mktemp) || { rm -f "$tmp"; exit 1; }
+        trap 'rm -f "$tmp" "$in_tmp"' EXIT
+        curl -fsSL --connect-timeout 15 --max-time 60 "$WARP_INSTALL_URL" -o "$tmp" || exit 1
+        is_valid_bash_script "$tmp" && bash -n "$tmp" || exit 1
+        # Prompts in distillium/warp-native/main/install.sh:
+        # 1) Language [1-2] -> 1 (English)
+        # 2) WARP+ license key (Enter to skip) -> empty or provided key
+        # 3) Watchdog interval [1-4, Enter=1] -> 1 (Every 5 min)
+        # Timeout 300s allows apt install + wgcf register retries (60s x 2) + handshake + checks
+        # without prematurely triggering warp-native's SIGTERM rollback.
+        printf '1\n%s\n1\n' "$warp_license" > "$in_tmp"
+        TERM="${TERM:-xterm}" timeout -k 15s 300s bash "$tmp" < "$in_tmp"
+    )
+}
+
+uninstall_warp_runner() {
     (
         local tmp
         tmp=$(mktemp) || exit 1
         trap 'rm -f "$tmp"' EXIT
-        curl -fsSL --connect-timeout 15 --max-time 60 "$WARP_INSTALL_URL" -o "$tmp" || exit 1
-        [[ -s "$tmp" ]] || exit 1
-        timeout 120s bash -c 'printf "1\n \n1\n" | bash "$1"' _ "$tmp"
+        curl -fsSL --connect-timeout 15 --max-time 60 "$WARP_UNINSTALL_URL" -o "$tmp" || exit 1
+        is_valid_bash_script "$tmp" && bash -n "$tmp" || exit 1
+        # distillium/warp-native/main/uninstall.sh uses 'set -e' and calls 'clear':
+        # ensure TERM is set so 'clear' never aborts uninstallation.
+        TERM="${TERM:-xterm}" timeout -k 15s 120s bash "$tmp" <<< "1"
     )
 }
 
 step_warp() {
     local force_reinstall="${1:-false}"
+    local warp_license="${2:-}"
     msg_section "4/5 · Cloudflare WARP"
 
     if [[ "$SKIP_WARP" == true ]]; then
@@ -1234,7 +2123,57 @@ step_warp() {
         return 0
     fi
 
-    run_with_spinner warn "Installing Cloudflare WARP (warp-native)" install_warp_runner || true
+    run_with_spinner warn "Installing Cloudflare WARP (warp-native)" install_warp_runner "$warp_license" || true
+
+    if is_warp_active; then
+        msg_ok "Cloudflare WARP interface 'warp' is UP"
+        return 0
+    else
+        msg_warn "WARP installer finished, but 'warp' interface is not active. Last log lines:"
+        tail -n 10 "$LOG_FILE" >&2 || true
+        return 1
+    fi
+}
+
+show_warp_status() {
+    msg_section "Cloudflare WARP Status"
+
+    if is_warp_active; then
+        msg_ok "WARP interface: active"
+    else
+        msg_warn "WARP interface: not active"
+    fi
+
+    if is_systemd_running; then
+        local wg_st ks_st
+        wg_st=$(systemctl is-active wg-quick@warp 2>/dev/null || echo "inactive")
+        ks_st=$(systemctl is-active warp-native-killswitch.service 2>/dev/null || echo "not installed")
+        printf '  wg-quick@warp : %s\n' "$wg_st"
+        printf '  Kill-Switch   : %s (mark 51888 -> warp only)\n' "$ks_st"
+    fi
+
+    if command -v warp &>/dev/null; then
+        printf '\n'
+        warp || true
+    elif command -v wg &>/dev/null && ip link show dev warp &>/dev/null; then
+        printf '\n'
+        wg show warp || true
+    fi
+
+    if ip link show dev warp 2>/dev/null | grep -E '<[^>]*UP[^>]*>' >/dev/null && command -v curl &>/dev/null; then
+        printf '\n'
+        local trace=""
+        trace=$(curl -fsS --interface warp --connect-timeout 4 --max-time 8 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)
+        if [[ -n "$trace" ]]; then
+            local cf_ip cf_warp cf_loc
+            cf_ip=$(awk -F'=' '$1=="ip"{print $2}' <<<"$trace")
+            cf_warp=$(awk -F'=' '$1=="warp"{print $2}' <<<"$trace")
+            cf_loc=$(awk -F'=' '$1=="loc"{print $2}' <<<"$trace")
+            msg_ok "Cloudflare trace: warp=${cf_warp:-?} | ip=${cf_ip:-?} | loc=${cf_loc:-?}"
+        else
+            msg_warn "Could not reach Cloudflare trace over 'warp' interface."
+        fi
+    fi
 }
 
 # ==============================================================================
@@ -1248,35 +2187,89 @@ check_docker_compose() {
     return 0
 }
 
-warn_if_compose_port_differs() {
+check_docker_ready() {
+    check_docker_compose || return 1
+    if ! docker info &>/dev/null; then
+        if is_systemd_running; then
+            msg_warn "Docker daemon is stopped — attempting to start..."
+            systemctl start docker >>"$LOG_FILE" 2>&1 || true
+        fi
+        if ! wait_for_docker_daemon; then
+            msg_err "Docker daemon is not running. Start it with 'systemctl start docker'."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+get_remnanode_container_id() {
+    local ids=""
+    ids=$(docker compose --project-directory "$REMNANODE_DIR" ps -q remnanode 2>/dev/null || true)
+    if [[ -z "$ids" ]]; then
+        ids=$(docker compose --project-directory "$REMNANODE_DIR" ps -q 2>/dev/null || true)
+    fi
+    if [[ -n "$ids" ]]; then
+        printf '%s' "${ids%%$'\n'*}"
+    fi
+}
+
+check_compose_security_and_port() {
+    local compose="${REMNANODE_DIR}/docker-compose.yml"
+    [[ -f "$compose" ]] || return 0
+
+    # Warn if ports: is published without network_mode: host (Docker ports bypass UFW!)
+    if grep -qE '^[[:space:]]+ports:[[:space:]]*(#.*|$|\[)' "$compose" 2>/dev/null \
+        && ! grep -qE '^[[:space:]]+network_mode:[[:space:]]*["\047]?host["\047]?' "$compose" 2>/dev/null; then
+        msg_warn "docker-compose.yml uses 'ports:' without 'network_mode: host'. Published Docker ports bypass UFW unless bound to 127.0.0.1!"
+    fi
+
     local compose_port
     compose_port=$(detect_node_port_from_compose)
     if [[ -n "$compose_port" && "$compose_port" != "$REMNANODE_PORT" ]]; then
-        msg_warn "docker-compose.yml uses port ${compose_port}, while UFW is configured for ${REMNANODE_PORT}/tcp. Update Node Port in Firewall menu if needed."
+        msg_warn "docker-compose.yml uses port ${compose_port}, while UFW is configured for ${REMNANODE_PORT}/tcp."
+        if has_tty && command -v ufw &>/dev/null && [[ -n "$PANEL_IP" ]]; then
+            local sync_ans=""
+            read -rp " Update UFW Node Port to ${compose_port}/tcp now? [Y/n]: " sync_ans </dev/tty || return 0
+            sync_ans="${sync_ans//[[:space:]]/}"
+            if [[ "${sync_ans,,}" != "n" && "${sync_ans,,}" != "no" ]]; then
+                local old_port="$REMNANODE_PORT"
+                REMNANODE_PORT="$compose_port"
+                PORT_EXPLICIT=true
+                if ! step_firewall "$old_port"; then
+                    REMNANODE_PORT="$old_port"
+                fi
+            fi
+        fi
     fi
 }
 
 edit_and_validate_compose() {
+    local ignore_cli_src="${1:-false}"
     check_docker_compose || return 1
-    mkdir -p "$REMNANODE_DIR" "$LOG_DIR"
+    mkdir -p "$REMNANODE_DIR"
+    ensure_log_file
 
     local target_compose="${REMNANODE_DIR}/docker-compose.yml"
 
-    if [[ -n "$COMPOSE_SRC" ]]; then
+    if [[ "$ignore_cli_src" != true && -n "$COMPOSE_SRC" ]]; then
+        # Validate BEFORE modifying the live docker-compose.yml
+        if ! docker compose --project-directory "$REMNANODE_DIR" -f "$COMPOSE_SRC" config -q >>"$LOG_FILE" 2>&1; then
+            msg_err "Provided compose file has invalid YAML syntax: ${COMPOSE_SRC}"
+            docker compose --project-directory "$REMNANODE_DIR" -f "$COMPOSE_SRC" config 2>&1 | tail -n 10 >&2 || true
+            return 1
+        fi
         local target_real
         target_real=$(readlink -f "$target_compose" 2>/dev/null || printf '%s' "$target_compose")
         if [[ "$COMPOSE_SRC" != "$target_real" ]]; then
-            cp -f "$COMPOSE_SRC" "$target_compose" || {
-                msg_err "Failed to copy compose file from ${COMPOSE_SRC}"
+            if ! atomic_install 600 "$COMPOSE_SRC" "$target_compose"; then
+                msg_err "Failed to install compose file from ${COMPOSE_SRC}"
                 return 1
-            }
+            fi
+        else
+            chmod 600 "$target_compose" 2>/dev/null || true
         fi
-        if ! docker compose --project-directory "$REMNANODE_DIR" config -q >>"$LOG_FILE" 2>&1; then
-            msg_err "Provided compose file has invalid YAML syntax: ${COMPOSE_SRC}"
-            return 1
-        fi
-        msg_ok "Copied and validated docker-compose.yml from ${COMPOSE_SRC}"
-        warn_if_compose_port_differs
+        msg_ok "Validated and installed docker-compose.yml from ${COMPOSE_SRC}"
+        check_compose_security_and_port
         return 0
     fi
 
@@ -1285,51 +2278,107 @@ edit_and_validate_compose() {
         return 1
     fi
 
-    local editor="${EDITOR:-}"
-    if [[ -z "$editor" ]] || ! command -v "$editor" &>/dev/null; then
+    # Build editor command array safely (supports EDITOR with flags & forces nano -w to prevent SECRET_KEY line-wrapping)
+    local -a editor_cmd=()
+    if [[ -n "${EDITOR:-}" ]]; then
+        read -ra editor_cmd <<<"$EDITOR"
+        if (( ${#editor_cmd[@]} == 0 )) || ! command -v "${editor_cmd[0]}" &>/dev/null; then
+            editor_cmd=()
+        fi
+    fi
+    if (( ${#editor_cmd[@]} == 0 )); then
         if command -v nano &>/dev/null; then
-            editor="nano"
+            editor_cmd=(nano -w)
         elif command -v vim &>/dev/null; then
-            editor="vim"
+            editor_cmd=(vim)
         elif command -v vi &>/dev/null; then
-            editor="vi"
+            editor_cmd=(vi)
         else
             msg_err "No text editor found (nano/vim/vi). Install nano or use --compose-file PATH."
             return 1
         fi
+    elif [[ "$(basename "${editor_cmd[0]}")" == "nano" ]]; then
+        # Ensure -w (--nowrap) is active for nano so long single-line SECRET_KEY never wraps
+        local has_nowrap=false arg
+        for arg in "${editor_cmd[@]:1}"; do
+            [[ "$arg" == "-w" || "$arg" == "--nowrap" ]] && has_nowrap=true
+        done
+        [[ "$has_nowrap" == false ]] && editor_cmd+=(-w)
+    fi
+
+    # Edit a staging copy (.yml suffix enables YAML highlighting) so cancelling never corrupts a working file
+    local tmp_compose=""
+    make_temp tmp_compose ".yml" || return 1
+    if [[ -f "$target_compose" ]]; then
+        cp -f "$target_compose" "$tmp_compose"
     fi
 
     printf '\n'
     printf ' %s%s── RemnaNode docker-compose.yml ──%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
     printf '  1. Paste your docker-compose.yml from the Remnawave panel\n'
-    printf '  2. Save and exit (%sCtrl+O → Enter → Ctrl+X%s in nano)\n' "$C_BOLD" "$C_RESET"
-    printf '  3. YAML syntax will be verified automatically\n'
+    printf '  2. Save and exit (%sCtrl+O -> Enter -> Ctrl+X%s in nano; line-wrap disabled)\n' "$C_BOLD" "$C_RESET"
+    printf '  3. YAML syntax will be verified automatically before saving\n'
     pause_prompt
 
     while true; do
-        "$editor" "$target_compose" </dev/tty || true
-        if [[ ! -s "$target_compose" ]]; then
+        "${editor_cmd[@]}" "$tmp_compose" </dev/tty || true
+        if [[ ! -s "$tmp_compose" ]]; then
             msg_err "docker-compose.yml is empty."
             local retry=""
-            read -rp " Re-open editor? [Y/n]: " retry </dev/tty || return 1
-            [[ "${retry,,}" == "n" || "${retry,,}" == "no" ]] && return 1
+            read -rp " Re-open editor? [Y/n]: " retry </dev/tty || { release_temp "$tmp_compose"; return 1; }
+            retry="${retry//[[:space:]]/}"
+            if [[ "${retry,,}" == "n" || "${retry,,}" == "no" ]]; then
+                release_temp "$tmp_compose"
+                return 1
+            fi
             continue
         fi
-        if docker compose --project-directory "$REMNANODE_DIR" config -q >>"$LOG_FILE" 2>&1; then
-            msg_ok "Validated and saved ${target_compose}"
-            warn_if_compose_port_differs
+        if docker compose --project-directory "$REMNANODE_DIR" -f "$tmp_compose" config -q >>"$LOG_FILE" 2>&1; then
+            if ! atomic_install 600 "$tmp_compose" "$target_compose"; then
+                msg_err "Failed to save ${target_compose}"
+                release_temp "$tmp_compose"
+                return 1
+            fi
+            release_temp "$tmp_compose"
+            msg_ok "Validated and saved ${target_compose} (mode 600)"
+            check_compose_security_and_port
             return 0
         fi
         msg_err "Invalid YAML in docker-compose.yml:"
-        docker compose --project-directory "$REMNANODE_DIR" config 2>&1 | tail -n 10 >&2 || true
+        docker compose --project-directory "$REMNANODE_DIR" -f "$tmp_compose" config 2>&1 | tail -n 10 >&2 || true
         local retry=""
-        read -rp " Re-open editor to fix? [Y/n]: " retry </dev/tty || return 1
-        [[ "${retry,,}" == "n" || "${retry,,}" == "no" ]] && return 1
+        read -rp " Re-open editor to fix? [Y/n]: " retry </dev/tty || { release_temp "$tmp_compose"; return 1; }
+        retry="${retry//[[:space:]]/}"
+        if [[ "${retry,,}" == "n" || "${retry,,}" == "no" ]]; then
+            release_temp "$tmp_compose"
+            return 1
+        fi
     done
 }
 
+verify_remnanode_running() {
+    sleep 2
+    local ps_out="" state=""
+    ps_out=$(docker compose --project-directory "$REMNANODE_DIR" ps -a --format '{{.Service}} {{.State}}' 2>/dev/null || true)
+    if [[ -n "$ps_out" ]]; then
+        state=$(awk '
+            $1 == "remnanode" && main == "" { main = $2 }
+            first == "" && $2 != "" { first = $2 }
+            END { print (main != "" ? main : first) }
+        ' <<<"$ps_out")
+    fi
+
+    if [[ "$state" == "running" ]]; then
+        msg_ok "RemnaNode container is running"
+        return 0
+    else
+        msg_warn "RemnaNode container state is '${state:-unknown}'. Check container logs (and SECRET_KEY / port conflicts)."
+        return 1
+    fi
+}
+
 attach_remnanode_logs() {
-    check_docker_compose || return 1
+    check_docker_ready || return 1
     if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
         msg_err "RemnaNode is not configured (${REMNANODE_DIR}/docker-compose.yml missing)."
         return 1
@@ -1342,36 +2391,61 @@ attach_remnanode_logs() {
     trap on_signal INT
 }
 
+show_xray_logs() {
+    check_docker_ready || return 1
+    if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
+        msg_err "RemnaNode is not configured (${REMNANODE_DIR}/docker-compose.yml missing)."
+        return 1
+    fi
+    local cid
+    cid=$(get_remnanode_container_id)
+    if [[ -z "$cid" ]]; then
+        msg_err "RemnaNode container is not running."
+        return 1
+    fi
+    printf '\n%s Xray Core logs (press Ctrl+C to stop if streaming)...%s\n\n' "$C_DIM" "$C_RESET"
+    local rc=0
+    trap ':' INT
+    docker exec "$cid" xlogs || rc=$?
+    trap on_signal INT
+    if (( rc != 0 && rc != 130 && rc != 143 )); then
+        msg_warn "Could not read xlogs from container (exit code ${rc}; ensure RemnaNode image supports 'xlogs')."
+    fi
+}
+
 step_remnanode() {
     msg_section "5/5 · RemnaNode Configuration & Startup"
 
-    check_docker_compose || return 1
-    mkdir -p "$REMNANODE_DIR" "$LOG_DIR"
+    check_docker_ready || return 1
+    mkdir -p "$REMNANODE_DIR"
+    ensure_log_file
 
     if [[ -n "$COMPOSE_SRC" ]] || [[ ! -s "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-        edit_and_validate_compose || return 1
+        edit_and_validate_compose false || return 1
     else
         msg_ok "Existing docker-compose.yml found — keeping current configuration"
         if ! docker compose --project-directory "$REMNANODE_DIR" config -q >>"$LOG_FILE" 2>&1; then
             msg_warn "Existing docker-compose.yml has YAML errors."
-            edit_and_validate_compose || return 1
+            edit_and_validate_compose false || return 1
         else
-            warn_if_compose_port_differs
+            check_compose_security_and_port
         fi
     fi
 
     run_with_spinner warn "Pulling RemnaNode Docker image" \
-        timeout 300s docker compose --project-directory "$REMNANODE_DIR" pull || true
+        timeout -k 15s 300s docker compose --project-directory "$REMNANODE_DIR" pull || true
     run_with_spinner fatal "Starting RemnaNode container" \
-        timeout 120s docker compose --project-directory "$REMNANODE_DIR" up -d || return 1
+        timeout -k 15s 180s docker compose --project-directory "$REMNANODE_DIR" up -d --remove-orphans || return 1
     run_with_spinner warn "Cleaning up dangling Docker images" docker image prune -f || true
 
+    verify_remnanode_running || true
+
     printf '\n'
-    printf ' %s%s════════════════════════════════════════════════════%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+    printf ' %s%s%s%s\n' "$C_BOLD" "$C_GREEN" "$LINE_BOLD" "$C_RESET"
     printf ' %s%s  Deployment Complete!%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
     printf ' %s  Manage anytime via:%s %s%s%s\n' "$C_DIM" "$C_RESET" "$C_BOLD" "$SCRIPT_NAME" "$C_RESET"
     printf ' %s  Install log:%s        %s\n' "$C_DIM" "$C_RESET" "$LOG_FILE"
-    printf ' %s%s════════════════════════════════════════════════════%s\n' "$C_BOLD" "$C_GREEN" "$C_RESET"
+    printf ' %s%s%s%s\n' "$C_BOLD" "$C_GREEN" "$LINE_BOLD" "$C_RESET"
 
     if [[ "$SKIP_LOGS" == false && -t 1 ]]; then
         attach_remnanode_logs
@@ -1379,6 +2453,11 @@ step_remnanode() {
 }
 
 run_full_setup() {
+    # Prompt for Panel IP up front so Steps 1-4 execute smoothly without mid-way pauses
+    if [[ -z "$PANEL_IP" ]]; then
+        prompt_panel_ip false false || return 1
+    fi
+
     step_packages_and_docker || return 1
     step_firewall || return 1
     step_sysctl_and_limits || return 1
@@ -1406,17 +2485,48 @@ get_remnanode_parts() {
         NODE_TEXT="compose missing"
         return
     fi
-    local state
-    state=$(docker compose --project-directory "$REMNANODE_DIR" ps -a --format '{{.State}}' 2>/dev/null | head -n 1 || true)
-    if [[ "$state" == "running" ]]; then
-        NODE_COLOR="$C_GREEN"
-        NODE_TEXT="● running"
-    elif [[ -n "$state" ]]; then
-        NODE_COLOR="$C_YELLOW"
-        NODE_TEXT="● ${state}"
-    else
+    if ! docker info &>/dev/null; then
         NODE_COLOR="$C_RED"
-        NODE_TEXT="● stopped"
+        NODE_TEXT="docker inactive"
+        return
+    fi
+
+    local ps_out rc=0
+    ps_out=$(docker compose --project-directory "$REMNANODE_DIR" ps -a --format '{{.Service}} {{.State}}' 2>/dev/null) || rc=$?
+    if (( rc != 0 )); then
+        NODE_COLOR="$C_RED"
+        NODE_TEXT="compose error"
+        return
+    fi
+
+    if [[ -z "$ps_out" ]]; then
+        NODE_COLOR="$C_RED"
+        NODE_TEXT="${SYM_DOT} stopped"
+        return
+    fi
+
+    local total=0 running=0 main_state="" svc st
+    while read -r svc st; do
+        [[ -z "$svc" ]] && continue
+        total=$((total + 1))
+        [[ "$st" == "running" ]] && running=$((running + 1))
+        [[ "$svc" == "remnanode" ]] && main_state="$st"
+    done <<<"$ps_out"
+
+    if (( total > 0 && running == total )); then
+        NODE_COLOR="$C_GREEN"
+        NODE_TEXT="${SYM_DOT} running"
+    elif [[ "$main_state" == "running" ]]; then
+        NODE_COLOR="$C_YELLOW"
+        NODE_TEXT="${SYM_DOT} partial (${running}/${total})"
+    elif [[ -n "$main_state" ]]; then
+        NODE_COLOR="$C_YELLOW"
+        NODE_TEXT="${SYM_DOT} ${main_state}"
+    else
+        local first_st="${ps_out%%$'\n'*}"
+        first_st="${first_st#* }"
+        NODE_COLOR="$C_YELLOW"
+        NODE_TEXT="${SYM_DOT} ${first_st:-stopped}"
     fi
 }
 
@@ -1424,9 +2534,12 @@ get_warp_parts() {
     if is_warp_active; then
         WARP_COLOR="$C_GREEN"
         WARP_TEXT="active"
+    elif is_warp_installed; then
+        WARP_COLOR="$C_YELLOW"
+        WARP_TEXT="installed (down)"
     else
         WARP_COLOR="$C_DIM"
-        WARP_TEXT="not active"
+        WARP_TEXT="not installed"
     fi
 }
 
@@ -1435,38 +2548,84 @@ get_ufw_status() {
         printf '%snot installed%s' "$C_DIM" "$C_RESET"
         return
     fi
-    if ufw status 2>/dev/null | grep -i "Status: active" >/dev/null; then
-        printf '%sactive%s (SSH:%s)' "$C_GREEN" "$C_RESET" "${SSH_PORT:-$(detect_ssh_port)}"
+    if is_ufw_active; then
+        local live_ssh
+        live_ssh=$(detect_ssh_port)
+        printf '%sactive%s (SSH:%s)' "$C_GREEN" "$C_RESET" "$live_ssh"
     else
         printf '%sinactive%s' "$C_YELLOW" "$C_RESET"
     fi
 }
 
+get_icmp_rules_status() {
+    local v4="no" v6="no"
+    if [[ -f /etc/ufw/before.rules ]] && grep -qE 'quanteq ICMP rate-limit \(IPv4\)|ICMP unreachable rate-limit \(IPv4\)' /etc/ufw/before.rules 2>/dev/null; then
+        v4="yes"
+    fi
+    if [[ "$(get_ufw_ipv6)" == "no" ]]; then
+        v6="disabled"
+    elif [[ -f /etc/ufw/before6.rules ]] && grep -qE 'quanteq ICMP rate-limit \(IPv6\)|ICMP unreachable rate-limit \(IPv6\)' /etc/ufw/before6.rules 2>/dev/null; then
+        v6="yes"
+    fi
+    printf 'IPv4=%s, IPv6=%s' "$v4" "$v6"
+}
+
 show_detailed_status() {
     msg_section "System & RemnaNode Status"
 
-    local cc qdisc ram iface ssh_p
+    local cc qdisc live_qdisc ram iface all_ssh compose_port udp443_state ct_cur ct_max ntp_sync log_size rp_all
     local NODE_COLOR="" NODE_TEXT="" WARP_COLOR="" WARP_TEXT=""
     get_remnanode_parts
     get_warp_parts
 
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "n/a")
     qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "n/a")
+    rp_all=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "n/a")
     ram=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo "?")
     iface=$(detect_default_iface)
-    ssh_p="${SSH_PORT:-$(detect_ssh_port)}"
+    live_qdisc=$(get_iface_live_qdisc "$iface")
+    all_ssh=$(detect_all_ssh_ports)
+    compose_port=$(detect_node_port_from_compose)
+    udp443_state=$([[ "$CLOSE_UDP_443" == true ]] && echo "blocked" || echo "kept/allowed")
+
+    ct_cur=$(sysctl -n net.netfilter.nf_conntrack_count 2>/dev/null || echo "n/a")
+    ct_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo "n/a")
+
+    ntp_sync="n/a"
+    if command -v timedatectl &>/dev/null; then
+        ntp_sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo "n/a")
+    fi
+
+    log_size="0B"
+    if [[ -f "$LOG_FILE" ]]; then
+        log_size=$(du -h "$LOG_FILE" 2>/dev/null | awk '{print $1}' || echo "?")
+    fi
 
     printf '  Script        : %s v%s (%s)\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "$BIN_LINK"
     printf '  Update URL    : %s\n' "$UPDATE_URL"
-    printf '  Panel IP      : %s (port %s/tcp)\n' "${PANEL_IP:-not set}" "$REMNANODE_PORT"
-    printf '  SSH Port      : %s/tcp\n' "$ssh_p"
+    printf '  Panel IP      : %s (UFW port %s/tcp)\n' "${PANEL_IP:-not set}" "$REMNANODE_PORT"
+    if [[ -n "$compose_port" && "$compose_port" != "$REMNANODE_PORT" ]]; then
+        printf '  %sPort Mismatch : docker-compose.yml uses %s, UFW allows %s!%s\n' \
+            "$C_YELLOW" "$compose_port" "$REMNANODE_PORT" "$C_RESET"
+    fi
+    printf '  SSH Port(s)   : %s/tcp\n' "${all_ssh// /, }"
     printf '  RemnaNode     : %s%s%s\n' "$NODE_COLOR" "$NODE_TEXT" "$C_RESET"
-    printf '  UFW Firewall  : %s\n' "$(get_ufw_status)"
-    printf '  Cloudflare    : %s%s%s\n' "$WARP_COLOR" "$WARP_TEXT" "$C_RESET"
-    printf '  Network       : CC=%s | qdisc=%s | iface=%s | RAM=%sMB\n' "$cc" "$qdisc" "${iface:-n/a}" "$ram"
-    printf '  Log File      : %s\n' "$LOG_FILE"
+    printf '  UFW Firewall  : %s | IPv6=%s | 443/udp=%s\n' "$(get_ufw_status)" "$(get_ufw_ipv6)" "$udp443_state"
+    printf '  ICMP Limit    : %s (%s)\n' "$(get_icmp_rules_status)" "$ICMP_RATE_LIMIT"
+    printf '  Cloudflare    : %s%s%s' "$WARP_COLOR" "$WARP_TEXT" "$C_RESET"
+    if is_systemd_running && systemctl list-unit-files warp-native-killswitch.service 2>/dev/null | grep -F "warp-native-killswitch.service" >/dev/null; then
+        printf ' (kill-switch: %s)' "$(systemctl is-active warp-native-killswitch.service 2>/dev/null || echo inactive)"
+    fi
+    printf '\n'
+    if is_warp_installed && [[ "$rp_all" == "1" ]]; then
+        printf '  %sWARP Warning  : net.ipv4.conf.all.rp_filter=1 (strict) breaks WARP Table=off — run Network Tuning!%s\n' \
+            "$C_YELLOW" "$C_RESET"
+    fi
+    printf '  Network       : CC=%s | default_qdisc=%s | rp_filter=%s | iface=%s (%s)\n' "$cc" "$qdisc" "$rp_all" "${iface:-n/a}" "$live_qdisc"
+    printf '  Resources     : RAM=%sMB | Conntrack=%s/%s | NTP synced=%s\n' "$ram" "$ct_cur" "$ct_max" "$ntp_sync"
+    printf '  Log File      : %s (%s)\n' "$LOG_FILE" "$log_size"
 
-    if command -v docker &>/dev/null && docker compose version &>/dev/null && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
+    if command -v docker &>/dev/null && docker info &>/dev/null && docker compose version &>/dev/null && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
         printf '\n%s Containers (%s):%s\n' "$C_BOLD" "$REMNANODE_DIR" "$C_RESET"
         docker compose --project-directory "$REMNANODE_DIR" ps -a 2>/dev/null || true
     fi
@@ -1481,10 +2640,12 @@ check_remote_version() {
     command -v curl &>/dev/null || return 0
 
     local remote_ver=""
-    remote_ver=$(curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 2 --max-time 3 "$UPDATE_URL" 2>/dev/null \
+    remote_ver=$(curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
+        --connect-timeout 2 --max-time 3 "$UPDATE_URL" 2>/dev/null \
         | awk -F'"' '/^readonly SCRIPT_VERSION=/ {print $2; exit}' || true)
     if [[ -z "$remote_ver" ]]; then
-        remote_ver=$(curl -fsSL -H "Cache-Control: no-cache" --connect-timeout 2 --max-time 3 "$FALLBACK_URL" 2>/dev/null \
+        remote_ver=$(curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
+            --connect-timeout 2 --max-time 3 "$FALLBACK_URL" 2>/dev/null \
             | awk -F'"' '/^readonly SCRIPT_VERSION=/ {print $2; exit}' || true)
     fi
     if [[ "$remote_ver" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
@@ -1507,24 +2668,57 @@ update_script() {
     local tmp=""
     make_temp tmp || return 1
 
-    if ! run_with_spinner warn "Downloading latest version (${UPDATE_URL})" \
+    if ! run_with_spinner err "Downloading latest version (${UPDATE_URL})" \
         download_script_to "$tmp" 10 30; then
         msg_err "Failed to download update from ${UPDATE_URL} and fallback URL."
+        release_temp "$tmp"
         return 1
     fi
 
     if ! is_valid_bash_script "$tmp"; then
-        msg_err "Downloaded file does not look like a valid bash script."
+        msg_err "Downloaded file is not a valid Linux bash script (bad shebang or CRLF endings)."
+        release_temp "$tmp"
+        return 1
+    fi
+
+    if ! head -c 4096 "$tmp" 2>/dev/null | grep -F 'readonly SCRIPT_NAME="quanteq"' >/dev/null; then
+        msg_err "Downloaded script does not match '${SCRIPT_NAME}' signature. Aborting update."
+        release_temp "$tmp"
         return 1
     fi
 
     if ! bash -n "$tmp" >>"$LOG_FILE" 2>&1; then
         msg_err "Downloaded script failed syntax check (bash -n). Aborting update."
+        release_temp "$tmp"
         return 1
     fi
 
     local new_ver
-    new_ver=$(awk -F'"' '/^readonly SCRIPT_VERSION=/ {print $2; exit}' "$tmp" || echo "unknown")
+    new_ver=$(extract_script_version "$tmp")
+    if [[ ! "$new_ver" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+        msg_err "Downloaded script has invalid SCRIPT_VERSION. Aborting update."
+        release_temp "$tmp"
+        return 1
+    fi
+
+    # Guard against accidental downgrade from a stale CDN cache
+    if version_gt "$SCRIPT_VERSION" "$new_ver"; then
+        msg_warn "Remote version (v${new_ver}) is older than current version (v${SCRIPT_VERSION})."
+        if has_tty; then
+            local ans=""
+            read -rp " Downgrade to v${new_ver} anyway? [y/N]: " ans </dev/tty || { release_temp "$tmp"; return 0; }
+            ans="${ans//[[:space:]]/}"
+            if [[ "${ans,,}" != "y" && "${ans,,}" != "yes" ]]; then
+                msg_info "Kept current version v${SCRIPT_VERSION}."
+                release_temp "$tmp"
+                return 0
+            fi
+        else
+            msg_info "Refusing automatic downgrade in non-interactive mode."
+            release_temp "$tmp"
+            return 0
+        fi
+    fi
 
     local cur_hash="" new_hash=""
     if command -v sha256sum &>/dev/null && [[ -f "$SCRIPT_PATH" ]]; then
@@ -1533,16 +2727,24 @@ update_script() {
     fi
 
     if [[ -n "$cur_hash" && "$cur_hash" == "$new_hash" ]]; then
-        msg_ok "${SCRIPT_NAME} is already up to date (v${SCRIPT_VERSION})."
+        chmod 755 "$SCRIPT_PATH" 2>/dev/null || true
+        ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
+        msg_ok "${SCRIPT_NAME} is already up to date (v${new_ver})."
+        release_temp "$tmp"
         return 0
     fi
 
     mkdir -p "$APP_DIR"
-    [[ -f "$SCRIPT_PATH" ]] && cp -f "$SCRIPT_PATH" "${SCRIPT_PATH}.bak"
-    install -m 755 "$tmp" "$SCRIPT_PATH"
+    [[ -f "$SCRIPT_PATH" ]] && { cp -pf "$SCRIPT_PATH" "${SCRIPT_PATH}.bak" 2>/dev/null || true; }
+    if ! atomic_install 755 "$tmp" "$SCRIPT_PATH"; then
+        msg_err "Failed to install updated script into ${SCRIPT_PATH}."
+        release_temp "$tmp"
+        return 1
+    fi
+    release_temp "$tmp"
     ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
 
-    msg_ok "Updated ${SCRIPT_NAME}: v${SCRIPT_VERSION} -> v${new_ver:-latest}"
+    msg_ok "Updated ${SCRIPT_NAME}: v${SCRIPT_VERSION} -> v${new_ver}"
 
     if [[ "$ACTION" == "menu" ]]; then
         msg_info "Reloading session with updated script..."
@@ -1557,7 +2759,8 @@ uninstall_script() {
 
     if has_tty; then
         local confirm=""
-        read -rp " Remove '${BIN_LINK}' and '${APP_DIR}'? (RemnaNode will NOT be touched) [y/N]: " confirm </dev/tty || return 0
+        read -rp " Remove '${BIN_LINK}' and '${APP_DIR}'? (RemnaNode, UFW, BBR & WARP will NOT be touched) [y/N]: " confirm </dev/tty || return 0
+        confirm="${confirm//[[:space:]]/}"
         if [[ "${confirm,,}" != "y" && "${confirm,,}" != "yes" ]]; then
             msg_info "Cancelled."
             return 0
@@ -1566,7 +2769,7 @@ uninstall_script() {
 
     rm -f "${BIN_LINK:?}"
     rm -rf "${APP_DIR:?}"
-    msg_ok "Uninstalled ${SCRIPT_NAME}. RemnaNode (${REMNANODE_DIR}) and system configs were kept."
+    msg_ok "Uninstalled ${SCRIPT_NAME}. RemnaNode (${REMNANODE_DIR}), UFW, BBR/sysctl, and WARP configs were kept."
     exit 0
 }
 
@@ -1574,6 +2777,7 @@ uninstall_script() {
 # Interactive Menus
 # ==============================================================================
 print_header() {
+    local context="${1:-sub}"
     [[ -t 1 ]] && clear
     check_remote_version
 
@@ -1596,133 +2800,311 @@ print_header() {
 
     printf '\n'
     printf ' %s%sQUANTEQ%s  %sv%s%s  ·  RemnaNode Manager\n' "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$SCRIPT_VERSION" "$C_RESET"
-    printf ' %s──────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+    printf ' %s%s%s\n' "$C_DIM" "$LINE_THIN" "$C_RESET"
     print_status_row "Node"  "$NODE_COLOR"  "$NODE_TEXT"  "BBR" "${cc} (${qdisc})"
     print_status_row "Panel" "$panel_color" "$panel_text" "UFW" "$(get_ufw_status)"
     print_status_row "WARP"  "$WARP_COLOR"  "$WARP_TEXT"  "RAM" "${ram} MB"
-    printf ' %s──────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+    printf ' %s%s%s\n' "$C_DIM" "$LINE_THIN" "$C_RESET"
 
     if [[ -n "$REMOTE_VERSION" ]] && version_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
-        printf '  %s[!] Update available: v%s -> v%s (select 9 to update)%s\n' \
-            "$C_YELLOW" "$SCRIPT_VERSION" "$REMOTE_VERSION" "$C_RESET"
-        printf ' %s──────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+        if [[ "$context" == "main" ]]; then
+            printf '  %s[!] Update available: v%s -> v%s (select 9 to update)%s\n' \
+                "$C_YELLOW" "$SCRIPT_VERSION" "$REMOTE_VERSION" "$C_RESET"
+        else
+            printf '  %s[!] Update available: v%s -> v%s (Main Menu -> 9)%s\n' \
+                "$C_YELLOW" "$SCRIPT_VERSION" "$REMOTE_VERSION" "$C_RESET"
+        fi
+        printf ' %s%s%s\n' "$C_DIM" "$LINE_THIN" "$C_RESET"
     fi
 }
 
 menu_remnanode() {
     while true; do
-        print_header
+        print_header "sub"
         printf '\n %sRemnaNode Management%s (%s)\n\n' "$C_BOLD" "$C_RESET" "$REMNANODE_DIR"
-        printf '   %s1)%s Deploy / Edit docker-compose.yml & Start\n' "$C_CYAN" "$C_RESET"
-        printf '   %s2)%s Restart RemnaNode\n' "$C_CYAN" "$C_RESET"
-        printf '   %s3)%s Update RemnaNode Image (pull + up)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s1)%s Deploy / Edit docker-compose.yml & Apply\n' "$C_CYAN" "$C_RESET"
+        printf '   %s2)%s Start / Recreate RemnaNode (down + up)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s3)%s Update RemnaNode Image (pull + down + up)\n' "$C_CYAN" "$C_RESET"
         printf '   %s4)%s Stop RemnaNode (down)\n' "$C_CYAN" "$C_RESET"
         printf '   %s5)%s View Live Container Logs\n' "$C_CYAN" "$C_RESET"
+        printf '   %s6)%s View Xray Core Logs (xlogs)\n' "$C_CYAN" "$C_RESET"
         printf '\n   %s0)%s Back to Main Menu\n\n' "$C_DIM" "$C_RESET"
 
         local choice=""
-        read -rp " ${C_CYAN}▸${C_RESET} Select option: " choice </dev/tty || return 0
+        read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Select option: " choice </dev/tty || return 0
+        choice="${choice//[[:space:]]/}"
         printf '\n'
 
         case "$choice" in
             1)
-                if edit_and_validate_compose; then
-                    run_with_spinner warn "Pulling image" \
-                        timeout 300s docker compose --project-directory "$REMNANODE_DIR" pull || true
-                    run_with_spinner warn "Starting RemnaNode" \
-                        timeout 120s docker compose --project-directory "$REMNANODE_DIR" up -d || true
+                if edit_and_validate_compose true && check_docker_ready; then
+                    run_with_spinner warn "Pulling RemnaNode image" \
+                        timeout -k 15s 300s docker compose --project-directory "$REMNANODE_DIR" pull || true
+                    if run_with_spinner err "Applying RemnaNode configuration" \
+                        timeout -k 15s 180s docker compose --project-directory "$REMNANODE_DIR" up -d --force-recreate --remove-orphans; then
+                        verify_remnanode_running || true
+                    fi
                 fi
                 pause_prompt
                 ;;
             2)
-                if check_docker_compose && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-                    run_with_spinner warn "Restarting RemnaNode" \
-                        docker compose --project-directory "$REMNANODE_DIR" restart || true
-                elif [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-                    msg_err "docker-compose.yml not found."
+                if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
+                    msg_err "docker-compose.yml not found. Use option 1 to deploy first."
+                elif check_docker_ready; then
+                    run_with_spinner warn "Stopping existing container" \
+                        timeout -k 15s 60s docker compose --project-directory "$REMNANODE_DIR" down || true
+                    if run_with_spinner err "Starting RemnaNode" \
+                        timeout -k 15s 180s docker compose --project-directory "$REMNANODE_DIR" up -d --remove-orphans; then
+                        verify_remnanode_running || true
+                    fi
                 fi
                 pause_prompt
                 ;;
             3)
-                if check_docker_compose && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-                    if run_with_spinner warn "Pulling latest RemnaNode image" \
-                        timeout 300s docker compose --project-directory "$REMNANODE_DIR" pull; then
-                        if run_with_spinner warn "Recreating container" \
-                            timeout 120s docker compose --project-directory "$REMNANODE_DIR" up -d; then
+                if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
+                    msg_err "docker-compose.yml not found. Use option 1 to deploy first."
+                elif check_docker_ready; then
+                    if run_with_spinner err "Pulling latest RemnaNode image" \
+                        timeout -k 15s 300s docker compose --project-directory "$REMNANODE_DIR" pull; then
+                        run_with_spinner warn "Stopping old container" \
+                            timeout -k 15s 60s docker compose --project-directory "$REMNANODE_DIR" down || true
+                        if run_with_spinner err "Starting updated container" \
+                            timeout -k 15s 180s docker compose --project-directory "$REMNANODE_DIR" up -d --remove-orphans; then
                             run_with_spinner warn "Pruning old images" docker image prune -f || true
+                            verify_remnanode_running || true
                         fi
                     fi
-                elif [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-                    msg_err "docker-compose.yml not found."
                 fi
                 pause_prompt
                 ;;
             4)
-                if check_docker_compose && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
-                    run_with_spinner warn "Stopping RemnaNode" \
-                        docker compose --project-directory "$REMNANODE_DIR" down || true
-                elif [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
+                if [[ ! -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
                     msg_err "docker-compose.yml not found."
+                elif check_docker_ready; then
+                    run_with_spinner err "Stopping RemnaNode" \
+                        timeout -k 15s 60s docker compose --project-directory "$REMNANODE_DIR" down || true
                 fi
                 pause_prompt
                 ;;
             5)
-                attach_remnanode_logs
+                attach_remnanode_logs || true
                 pause_prompt
                 ;;
-            0|"") return 0 ;;
-            *) msg_warn "Invalid option."; sleep 1 ;;
+            6)
+                show_xray_logs || true
+                pause_prompt
+                ;;
+            0|q|Q|"") return 0 ;;
+            *) msg_warn "Invalid option: ${choice}"; sleep 1 ;;
         esac
     done
 }
 
 menu_firewall() {
     while true; do
-        print_header
-        printf '\n %sFirewall (UFW) & Panel Settings%s\n\n' "$C_BOLD" "$C_RESET"
+        print_header "sub"
+        local udp443_label
+        if [[ "$CLOSE_UDP_443" == true ]]; then
+            udp443_label="${C_YELLOW}blocked${C_RESET} (Reality stealth)"
+        else
+            udp443_label="${C_GREEN}allowed/kept${C_RESET} (QUIC / Hysteria2)"
+        fi
+
+        local panel_disp
+        if [[ -n "$PANEL_IP" ]]; then
+            panel_disp=$(format_host_port "$PANEL_IP" "$REMNANODE_PORT")
+        else
+            panel_disp="not set:${REMNANODE_PORT}"
+        fi
+
+        printf '\n %sFirewall (UFW) & Panel Settings%s\n' "$C_BOLD" "$C_RESET"
+        printf '  %sPanel:%s %s  |  %s443/udp:%s %s  |  %sUFW IPv6:%s %s\n\n' \
+            "$C_DIM" "$C_RESET" "$panel_disp" \
+            "$C_DIM" "$C_RESET" "$udp443_label" \
+            "$C_DIM" "$C_RESET" "$(get_ufw_ipv6)"
         printf '   %s1)%s Change Panel IP & Re-apply UFW Rules\n' "$C_CYAN" "$C_RESET"
         printf '   %s2)%s Change Node Port (current: %s) & Re-apply UFW\n' "$C_CYAN" "$C_RESET" "$REMNANODE_PORT"
-        printf '   %s3)%s Re-apply UFW & ICMP Rate-Limiting\n' "$C_CYAN" "$C_RESET"
-        printf '   %s4)%s Show UFW Status (verbose)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s3)%s Toggle 443/udp (QUIC / Hysteria2)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s4)%s Re-apply UFW & ICMP Rate-Limiting\n' "$C_CYAN" "$C_RESET"
+        printf '   %s5)%s Show UFW Status (verbose) & ICMP Status\n' "$C_CYAN" "$C_RESET"
         printf '\n   %s0)%s Back to Main Menu\n\n' "$C_DIM" "$C_RESET"
 
         local choice=""
-        read -rp " ${C_CYAN}▸${C_RESET} Select option: " choice </dev/tty || return 0
+        read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Select option: " choice </dev/tty || return 0
+        choice="${choice//[[:space:]]/}"
         printf '\n'
 
         case "$choice" in
             1)
-                prompt_panel_ip true && step_firewall || true
+                local old_ip="$PANEL_IP"
+                if prompt_panel_ip true false; then
+                    if ! step_firewall; then
+                        PANEL_IP="$old_ip"
+                        msg_warn "Reverted Panel IP to '${PANEL_IP:-unset}' due to firewall error."
+                    fi
+                fi
                 pause_prompt
                 ;;
             2)
                 local new_port=""
-                read -rp " ${C_CYAN}▸${C_RESET} Enter RemnaNode port [${REMNANODE_PORT}]: " new_port </dev/tty || continue
+                read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Enter RemnaNode port [${REMNANODE_PORT}]: " new_port </dev/tty || continue
                 new_port="${new_port//[[:space:]]/}"
                 if [[ -n "$new_port" ]]; then
                     if validate_port "$new_port"; then
                         local old_port="$REMNANODE_PORT"
                         REMNANODE_PORT="$((10#$new_port))"
                         PORT_EXPLICIT=true
-                        if ! step_firewall "$old_port"; then
+                        if step_firewall "$old_port"; then
+                            local c_port
+                            c_port=$(detect_node_port_from_compose)
+                            if [[ -n "$c_port" && "$c_port" != "$REMNANODE_PORT" ]]; then
+                                msg_warn "Remember to update NODE_PORT in ${REMNANODE_DIR}/docker-compose.yml (currently ${c_port}) and in Remnawave Panel."
+                            fi
+                        else
                             REMNANODE_PORT="$old_port"
                         fi
                     else
-                        msg_err "Invalid port number."
+                        msg_err "Invalid port number (1-65535)."
                     fi
                 fi
                 pause_prompt
                 ;;
             3)
-                step_firewall || true
+                if ! command -v ufw &>/dev/null; then
+                    msg_err "UFW is not installed."
+                elif [[ "$CLOSE_UDP_443" == true ]]; then
+                    ensure_log_file
+                    if ufw allow 443/udp >>"$LOG_FILE" 2>&1; then
+                        CLOSE_UDP_443=false
+                        UDP_443_EXPLICIT=true
+                        save_config
+                        msg_ok "Allowed 443/udp in UFW (QUIC / Hysteria2 enabled)"
+                        if ! is_ufw_active; then
+                            msg_warn "UFW is currently inactive — run option 4 to enable firewall."
+                        fi
+                    else
+                        msg_err "Failed to allow 443/udp in UFW (check ${LOG_FILE})."
+                    fi
+                else
+                    ensure_log_file
+                    CLOSE_UDP_443=true
+                    UDP_443_EXPLICIT=true
+                    # Guarantee public 443/tcp exists before removing any bare '443' rule
+                    ufw allow 443/tcp >>"$LOG_FILE" 2>&1 || true
+                    delete_ufw_udp_443
+                    save_config
+                    msg_ok "Removed 443/udp allow rule from UFW (QUIC blocked)"
+                    if ! is_ufw_active; then
+                        msg_warn "UFW is currently inactive — run option 4 to enable firewall."
+                    fi
+                fi
                 pause_prompt
                 ;;
             4)
-                ufw status verbose 2>/dev/null || msg_err "UFW is not installed."
+                step_firewall || true
                 pause_prompt
                 ;;
-            0|"") return 0 ;;
-            *) msg_warn "Invalid option."; sleep 1 ;;
+            5)
+                if command -v ufw &>/dev/null; then
+                    ufw status verbose 2>/dev/null || true
+                    printf '\n  ICMP rate-limit rules: %s (%s)\n' "$(get_icmp_rules_status)" "$ICMP_RATE_LIMIT"
+                else
+                    msg_err "UFW is not installed."
+                fi
+                pause_prompt
+                ;;
+            0|q|Q|"") return 0 ;;
+            *) msg_warn "Invalid option: ${choice}"; sleep 1 ;;
+        esac
+    done
+}
+
+restart_warp_service() {
+    # Clean up unmanaged 'warp' interface if brought up outside systemd (otherwise restart fails with 'File exists')
+    if ! systemctl is-active --quiet wg-quick@warp 2>/dev/null && ip link show dev warp &>/dev/null; then
+        wg-quick down warp &>/dev/null || ip link delete dev warp &>/dev/null || true
+    fi
+    systemctl restart wg-quick@warp
+}
+
+menu_warp() {
+    while true; do
+        print_header "sub"
+        printf '\n %sCloudflare WARP Management%s (distillium/warp-native)\n\n' "$C_BOLD" "$C_RESET"
+        printf '   %s1)%s Install / Reinstall Cloudflare WARP\n' "$C_CYAN" "$C_RESET"
+        printf '   %s2)%s Check WARP Status, Kill-Switch & Exit IP\n' "$C_CYAN" "$C_RESET"
+        printf '   %s3)%s Restart WARP Interface (wg-quick@warp)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s4)%s Uninstall Cloudflare WARP\n' "$C_CYAN" "$C_RESET"
+        printf '\n   %s0)%s Back to Main Menu\n\n' "$C_DIM" "$C_RESET"
+
+        local choice=""
+        read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Select option: " choice </dev/tty || return 0
+        choice="${choice//[[:space:]]/}"
+        printf '\n'
+
+        case "$choice" in
+            1)
+                SKIP_WARP=false
+                local proceed=true
+                if is_warp_active; then
+                    local re_warp=""
+                    read -rp " WARP is already active. Re-run installer anyway? [y/N]: " re_warp </dev/tty || continue
+                    re_warp="${re_warp//[[:space:]]/}"
+                    if [[ "${re_warp,,}" != "y" && "${re_warp,,}" != "yes" ]]; then
+                        proceed=false
+                        msg_info "Skipped."
+                    fi
+                fi
+                if [[ "$proceed" == true ]]; then
+                    local lic_key=""
+                    read -rp " Optional WARP+ license key (Enter for free WARP): " lic_key </dev/tty || true
+                    lic_key="${lic_key//[[:space:]]/}"
+                    step_warp true "$lic_key" || true
+                fi
+                pause_prompt
+                ;;
+            2)
+                show_warp_status
+                pause_prompt
+                ;;
+            3)
+                if [[ ! -f /etc/wireguard/warp.conf ]]; then
+                    msg_err "WARP config not found (/etc/wireguard/warp.conf). Install WARP first."
+                elif is_systemd_running && systemctl list-unit-files wg-quick@.service 2>/dev/null | grep -F "wg-quick@.service" >/dev/null; then
+                    run_with_spinner err "Restarting wg-quick@warp" restart_warp_service || true
+                    if is_warp_active; then
+                        msg_ok "WARP interface is active"
+                    else
+                        msg_warn "WARP interface is still down after restart."
+                    fi
+                else
+                    msg_err "wg-quick@warp systemd service is not available."
+                fi
+                pause_prompt
+                ;;
+            4)
+                if ! is_warp_installed && ! is_warp_active; then
+                    msg_info "Cloudflare WARP does not appear to be installed."
+                else
+                    local confirm=""
+                    read -rp " Uninstall Cloudflare WARP (warp-native)? [y/N]: " confirm </dev/tty || continue
+                    confirm="${confirm//[[:space:]]/}"
+                    if [[ "${confirm,,}" == "y" || "${confirm,,}" == "yes" ]]; then
+                        if run_with_spinner err "Uninstalling Cloudflare WARP (warp-native)" uninstall_warp_runner; then
+                            if ! is_warp_active && ! is_warp_installed; then
+                                msg_ok "Cloudflare WARP removed cleanly"
+                            else
+                                msg_warn "WARP uninstaller finished, but some WARP artifacts/interface still remain."
+                            fi
+                        fi
+                    else
+                        msg_info "Cancelled."
+                    fi
+                fi
+                pause_prompt
+                ;;
+            0|q|Q|"") return 0 ;;
+            *) msg_warn "Invalid option: ${choice}"; sleep 1 ;;
         esac
     done
 }
@@ -1734,33 +3116,43 @@ menu_main() {
     fi
 
     while true; do
-        print_header
+        print_header "main"
         printf '\n %sSetup & Deployment%s\n' "$C_BOLD" "$C_RESET"
         printf '   %s1)%s Full Node Setup (Packages, UFW, BBR, WARP, RemnaNode)\n' "$C_CYAN" "$C_RESET"
-        printf '   %s2)%s RemnaNode Management (Start / Update / Edit / Logs)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s2)%s RemnaNode Management (Deploy / Start / Update / Logs)\n' "$C_CYAN" "$C_RESET"
 
         printf '\n %sSystem & Network%s\n' "$C_BOLD" "$C_RESET"
-        printf '   %s3)%s Firewall (UFW) & Panel IP\n' "$C_CYAN" "$C_RESET"
-        printf '   %s4)%s Network Tuning (BBR, Sysctl, Conntrack, Limits)\n' "$C_CYAN" "$C_RESET"
-        printf '   %s5)%s Cloudflare WARP (Install / Reinstall)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s3)%s Firewall (UFW), Panel IP & Ports\n' "$C_CYAN" "$C_RESET"
+        printf '   %s4)%s Network Tuning (BBR, FQ, Sysctl, Conntrack, Limits)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s5)%s Cloudflare WARP (Install / Status / Restart / Remove)\n' "$C_CYAN" "$C_RESET"
         printf '   %s6)%s System Packages & Docker\n' "$C_CYAN" "$C_RESET"
 
         printf '\n %sScript & Diagnostics%s\n' "$C_BOLD" "$C_RESET"
-        printf '   %s7)%s System & Node Status\n' "$C_CYAN" "$C_RESET"
-        printf '   %s8)%s View Script Logs (last 40 lines)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s7)%s System & Node Status (Full Diagnostics)\n' "$C_CYAN" "$C_RESET"
+        printf '   %s8)%s View Script Logs (last 50 lines)\n' "$C_CYAN" "$C_RESET"
         printf '   %s9)%s Update Script (%s)\n' "$C_CYAN" "$C_RESET" "$SCRIPT_NAME"
         printf '  %s10)%s Uninstall Script\n' "$C_CYAN" "$C_RESET"
 
-        printf '\n   %s0)%s Exit\n\n' "$C_DIM" "$C_RESET"
+        printf '\n   %s0)%s Exit  %s(Enter = refresh)%s\n\n' "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
 
         local choice=""
-        read -rp " ${C_CYAN}▸${C_RESET} Select option: " choice </dev/tty || exit 0
+        read -rp " ${C_CYAN}${SYM_PROMPT}${C_RESET} Select option: " choice </dev/tty || exit 0
+        choice="${choice//[[:space:]]/}"
+        [[ -z "$choice" ]] && continue
         printf '\n'
 
         case "$choice" in
             1)
                 SKIP_LOGS=true
-                run_full_setup || true
+                if run_full_setup; then
+                    printf '\n'
+                    local view_logs=""
+                    read -rp " View live RemnaNode container logs now? [y/N]: " view_logs </dev/tty || true
+                    view_logs="${view_logs//[[:space:]]/}"
+                    if [[ "${view_logs,,}" == "y" || "${view_logs,,}" == "yes" ]]; then
+                        attach_remnanode_logs || true
+                    fi
+                fi
                 SKIP_LOGS=false
                 pause_prompt
                 ;;
@@ -1770,21 +3162,7 @@ menu_main() {
                 step_sysctl_and_limits || true
                 pause_prompt
                 ;;
-            5)
-                SKIP_WARP=false
-                if is_warp_active; then
-                    local re_warp=""
-                    read -rp " WARP is already active. Re-run installer anyway? [y/N]: " re_warp </dev/tty || continue
-                    if [[ "${re_warp,,}" == "y" || "${re_warp,,}" == "yes" ]]; then
-                        step_warp true || true
-                    else
-                        msg_info "Skipped."
-                    fi
-                else
-                    step_warp false || true
-                fi
-                pause_prompt
-                ;;
+            5) menu_warp ;;
             6)
                 step_packages_and_docker || true
                 pause_prompt
@@ -1794,8 +3172,8 @@ menu_main() {
                 pause_prompt
                 ;;
             8)
-                if [[ -f "$LOG_FILE" ]]; then
-                    tail -n 40 "$LOG_FILE"
+                if [[ -s "$LOG_FILE" ]]; then
+                    tail -n 50 "$LOG_FILE"
                 else
                     msg_info "Log file is empty (${LOG_FILE})."
                 fi
@@ -1808,7 +3186,7 @@ menu_main() {
             10)
                 uninstall_script
                 ;;
-            0)
+            0|q|Q)
                 printf ' %sBye!%s\n' "$C_DIM" "$C_RESET"
                 exit 0
                 ;;
@@ -1839,6 +3217,7 @@ main() {
         setup)  run_full_setup ;;
         status) show_detailed_status ;;
         logs)   attach_remnanode_logs ;;
+        xlogs)  show_xray_logs ;;
         update) update_script ;;
         remove) uninstall_script ;;
         *)      usage; exit 1 ;;
