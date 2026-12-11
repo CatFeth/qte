@@ -9,7 +9,7 @@ set -uo pipefail
 
 # --- Metadata & URLs ---
 readonly SCRIPT_NAME="quanteq"
-readonly SCRIPT_VERSION="2.1.1"
+readonly SCRIPT_VERSION="2.1.2"
 readonly UPDATE_URL="https://qte.catfeth.link"
 readonly FALLBACK_URL="https://raw.githubusercontent.com/CatFeth/qte/main/quanteq"
 readonly WARP_INSTALL_URL="https://raw.githubusercontent.com/distillium/warp-native/main/install.sh"
@@ -57,10 +57,13 @@ PORT_FROM_CONFIG=false
 SSH_PORT=""
 CLOSE_UDP_443=true
 UDP_443_EXPLICIT=false
+LAST_SEEN_VERSION=""
 COMPOSE_SRC=""
 SKIP_UPGRADE=false
 SKIP_WARP=false
 SKIP_LOGS=false
+AUTO_YES=false
+POST_UPDATE=false
 ACTION="menu"
 
 # --- Internal runtime state ---
@@ -71,6 +74,10 @@ REMOTE_VERSION=""
 UPDATE_CHECKED=false
 IPV6_CAPABLE=false
 IPV6_USABLE=false
+MIGRATE_UFW=false
+MIGRATE_SYSCTL=false
+MIGRATE_DOCKER_LOGS=false
+MIGRATION_ITEMS=()
 
 # --- Colors & UI ---
 if [[ -t 1 ]]; then
@@ -497,6 +504,7 @@ ${C_BOLD}Usage:${C_RESET}
   ${SCRIPT_NAME} logs                 Attach to RemnaNode container logs
   ${SCRIPT_NAME} xlogs                Show Xray Core logs (docker exec xlogs)
   ${SCRIPT_NAME} update               Update ${SCRIPT_NAME} from ${UPDATE_URL}
+  ${SCRIPT_NAME} migrate [-y]         Check & apply pending system config updates
   ${SCRIPT_NAME} remove               Uninstall ${SCRIPT_NAME} from system
 
 ${C_BOLD}Setup Options:${C_RESET}
@@ -507,6 +515,7 @@ ${C_BOLD}Setup Options:${C_RESET}
       --skip-warp          Skip Cloudflare WARP installation
       --keep-udp-443       Do not remove 443/udp allow rule from UFW
       --no-logs            Do not attach to container logs after start
+  -y, --yes                Auto-confirm prompts (for 'migrate' / 'update')
   -v, --version            Show version
   -h, --help               Show this help message
 EOF
@@ -518,7 +527,7 @@ parse_args() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            setup|status|logs|xlogs|update|remove|menu)
+            setup|status|logs|xlogs|update|migrate|remove|menu)
                 if [[ "$action_explicit" == true ]]; then
                     msg_err "Unexpected extra command: $1"
                     usage
@@ -559,6 +568,8 @@ parse_args() {
             --skip-warp)    SKIP_WARP=true; has_setup_flags=true; shift ;;
             --keep-udp-443) CLOSE_UDP_443=false; UDP_443_EXPLICIT=true; has_setup_flags=true; shift ;;
             --no-logs)      SKIP_LOGS=true; has_setup_flags=true; shift ;;
+            -y|--yes)       AUTO_YES=true; shift ;;
+            --post-update|--from-update) POST_UPDATE=true; shift ;;
             -v|--version)   printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
             -h|--help)      usage; exit 0 ;;
             *)
@@ -740,6 +751,11 @@ load_config() {
                     CLOSE_UDP_443="$val"
                 fi
                 ;;
+            LAST_SEEN_VERSION)
+                if [[ "$val" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+                    LAST_SEEN_VERSION="$val"
+                fi
+                ;;
         esac
     done < "$CONFIG_FILE"
 }
@@ -754,6 +770,7 @@ PANEL_IP="${PANEL_IP}"
 REMNANODE_PORT="${REMNANODE_PORT}"
 SSH_PORT="${SSH_PORT}"
 CLOSE_UDP_443="${CLOSE_UDP_443}"
+LAST_SEEN_VERSION="${LAST_SEEN_VERSION}"
 EOF
     local rc=0
     atomic_install 600 "$tmp" "$CONFIG_FILE" || rc=$?
@@ -2462,7 +2479,237 @@ run_full_setup() {
     step_firewall || return 1
     step_sysctl_and_limits || return 1
     step_warp false || true
+    LAST_SEEN_VERSION="$SCRIPT_VERSION"
+    save_config || true
     step_remnanode || return 1
+}
+
+# ==============================================================================
+# System Config Migrations (Post-Update Detection & Sync)
+# ==============================================================================
+detect_pending_migrations() {
+    MIGRATE_UFW=false
+    MIGRATE_SYSCTL=false
+    MIGRATE_DOCKER_LOGS=false
+    MIGRATION_ITEMS=()
+
+    local ufw_before="/etc/ufw/before.rules"
+    local ufw_before6="/etc/ufw/before6.rules"
+    local ufw_sysctl="/etc/ufw/sysctl.conf"
+    local net_unit="/etc/systemd/system/network-tune-persist.service"
+
+    # 1. UFW / ICMP / rp_filter migrations (only on nodes where UFW or quanteq config is in use)
+    if command -v ufw &>/dev/null; then
+        local ufw_managed=false
+        if is_ufw_active || [[ -f "$CONFIG_FILE" ]]; then
+            ufw_managed=true
+        elif [[ -f "$ufw_before" ]] && grep -qE 'quanteq ICMP rate-limit|ICMP unreachable rate-limit' "$ufw_before" 2>/dev/null; then
+            ufw_managed=true
+        fi
+
+        if [[ "$ufw_managed" == true ]]; then
+            if [[ -f "$ufw_before" ]]; then
+                if grep -Fq '# --- ICMP unreachable rate-limit (' "$ufw_before" 2>/dev/null; then
+                    MIGRATE_UFW=true
+                    MIGRATION_ITEMS+=("UFW/ICMP: migrate legacy IPv4 ICMP rate-limit before RELATED,ESTABLISHED + preserve PMTUD")
+                elif grep -Fq '# --- BEGIN quanteq ICMP rate-limit (IPv4) ---' "$ufw_before" 2>/dev/null \
+                    && ! grep -Fq -- '--icmp-type fragmentation-needed' "$ufw_before" 2>/dev/null; then
+                    MIGRATE_UFW=true
+                    MIGRATION_ITEMS+=("UFW/ICMP: add IPv4 fragmentation-needed (PMTUD) exemption to before.rules")
+                fi
+            fi
+
+            if [[ "$(get_ufw_ipv6)" != "no" && -f "$ufw_before6" ]] \
+                && grep -Fq '# --- ICMP unreachable rate-limit (' "$ufw_before6" 2>/dev/null; then
+                MIGRATE_UFW=true
+                MIGRATION_ITEMS+=("UFW/ICMP: migrate legacy IPv6 ICMP rate-limit before RELATED,ESTABLISHED")
+            fi
+
+            if [[ -f "$ufw_sysctl" ]] \
+                && grep -qE '^[[:space:]]*net[/.]ipv4[/.]conf[/.](default|all)[/.]rp_filter[[:space:]]*=[[:space:]]*1([[:space:]]|#|$)' "$ufw_sysctl" 2>/dev/null; then
+                MIGRATE_UFW=true
+                MIGRATION_ITEMS+=("UFW/WARP: /etc/ufw/sysctl.conf has strict rp_filter=1 (reverts loose mode on reload & breaks WARP)")
+            fi
+
+            if is_ufw_active && is_systemd_running && ! systemctl is-enabled --quiet ufw 2>/dev/null; then
+                MIGRATE_UFW=true
+                MIGRATION_ITEMS+=("UFW: enable ufw.service in systemd so firewall rules persist after reboot")
+            fi
+        fi
+    fi
+
+    # 2. Network tuning / BBR / FQ / Sysctl / Systemd migrations (only if tuning or WARP was configured)
+    local sysctl_managed=false
+    if [[ -f "$SYSCTL_CONF" || -f "$LEGACY_SYSCTL_D" || -f "$net_unit" || -f "$SYSTEMD_LIMITS_CONF" || -f "$LEGACY_SYSTEMD_LIMITS_CONF" ]] \
+        || is_warp_installed; then
+        sysctl_managed=true
+    elif [[ -f /etc/sysctl.conf ]] && grep -Fq '# --- BBR & Network Tweaks ---' /etc/sysctl.conf 2>/dev/null; then
+        sysctl_managed=true
+    fi
+
+    if [[ "$sysctl_managed" == true ]]; then
+        if { [[ -f "$LEGACY_SYSCTL_D" ]] && head -n 3 "$LEGACY_SYSCTL_D" 2>/dev/null | grep -F "# Managed by ${SCRIPT_NAME}" >/dev/null; } \
+            || { [[ -f /etc/sysctl.conf ]] && grep -Fq '# --- BBR & Network Tweaks ---' /etc/sysctl.conf 2>/dev/null && grep -Fq 'net.ipv4.icmp_ratemask = 6160' /etc/sysctl.conf 2>/dev/null; }; then
+            MIGRATE_SYSCTL=true
+            MIGRATION_ITEMS+=("Sysctl: migrate legacy network tweaks to ${SYSCTL_CONF}")
+        elif [[ -f "$SYSCTL_CONF" ]]; then
+            if ! grep -qE '^[[:space:]]*net\.ipv4\.conf\.all\.rp_filter[[:space:]]*=[[:space:]]*2([[:space:]]|#|$)' "$SYSCTL_CONF" 2>/dev/null \
+                || ! grep -qE '^[[:space:]]*net\.ipv4\.icmp_ratemask[[:space:]]*=[[:space:]]*6168([[:space:]]|#|$)' "$SYSCTL_CONF" 2>/dev/null; then
+                MIGRATE_SYSCTL=true
+                MIGRATION_ITEMS+=("Sysctl: update ${SYSCTL_CONF} (loose rp_filter=2, icmp_ratemask=6168)")
+            fi
+        fi
+
+        if is_systemd_running && [[ -f "$net_unit" ]]; then
+            if grep -Fq 'sed -nE' "$net_unit" 2>/dev/null \
+                || ! grep -qE '^After=.*ufw\.service' "$net_unit" 2>/dev/null \
+                || ! grep -Fq "$SYSCTL_CONF" "$net_unit" 2>/dev/null; then
+                MIGRATE_SYSCTL=true
+                MIGRATION_ITEMS+=("Systemd: update network-tune-persist.service (fix qdisc ExecStart escape & After=ufw.service)")
+            fi
+        fi
+
+        if [[ -f "$LEGACY_SYSTEMD_LIMITS_CONF" && ! -f "$SYSTEMD_LIMITS_CONF" ]] \
+            && [[ "$(tr -d '\r\n ' < "$LEGACY_SYSTEMD_LIMITS_CONF" 2>/dev/null)" == "[Manager]DefaultLimitNOFILE=1024:1048576" ]]; then
+            MIGRATE_SYSCTL=true
+            MIGRATION_ITEMS+=("Limits: migrate ${LEGACY_SYSTEMD_LIMITS_CONF} to ${SYSTEMD_LIMITS_CONF}")
+        fi
+
+        if is_warp_installed && [[ "$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo "")" == "1" ]]; then
+            MIGRATE_SYSCTL=true
+            MIGRATION_ITEMS+=("Kernel/WARP: live net.ipv4.conf.all.rp_filter=1 (strict) breaks WARP Table=off")
+        fi
+    fi
+
+    # 3. Docker JSON log rotation (non-disruptive)
+    if command -v docker &>/dev/null && [[ ! -f /etc/docker/daemon.json ]]; then
+        MIGRATE_DOCKER_LOGS=true
+        MIGRATION_ITEMS+=("Docker: create /etc/docker/daemon.json with json-file log rotation (10m x 3)")
+    fi
+}
+
+apply_pending_migrations() {
+    detect_pending_migrations
+    if (( ${#MIGRATION_ITEMS[@]} == 0 )); then
+        msg_ok "All system configurations are already up to date with v${SCRIPT_VERSION}."
+        if [[ -f "$CONFIG_FILE" && "$LAST_SEEN_VERSION" != "$SCRIPT_VERSION" ]]; then
+            LAST_SEEN_VERSION="$SCRIPT_VERSION"
+            save_config || true
+        fi
+        return 0
+    fi
+
+    local failed=0
+
+    if [[ "$MIGRATE_UFW" == true ]]; then
+        if [[ -n "$PANEL_IP" ]] || has_tty; then
+            step_firewall || failed=$((failed + 1))
+        else
+            msg_info "No Panel IP / TTY for full UFW re-apply — applying safe rp_filter & ufw.service fixes only"
+            ensure_ufw_rp_filter_loose || failed=$((failed + 1))
+            if is_systemd_running && is_ufw_active; then
+                systemctl enable ufw >>"$LOG_FILE" 2>&1 || true
+            fi
+        fi
+    fi
+
+    if [[ "$MIGRATE_SYSCTL" == true ]]; then
+        step_sysctl_and_limits || failed=$((failed + 1))
+    fi
+
+    if [[ "$MIGRATE_DOCKER_LOGS" == true ]]; then
+        msg_section "Docker Log Rotation"
+        if configure_docker_log_rotation; then
+            if is_systemd_running && docker info &>/dev/null && [[ -z "$(docker ps -q 2>/dev/null || true)" ]]; then
+                systemctl restart docker >>"$LOG_FILE" 2>&1 || true
+                msg_ok "Created /etc/docker/daemon.json (10m x 3) and restarted idle Docker daemon"
+            else
+                msg_ok "Created /etc/docker/daemon.json (10m x 3) — takes effect on next Docker restart (running containers untouched)"
+            fi
+        else
+            msg_err "Failed to create /etc/docker/daemon.json"
+            failed=$((failed + 1))
+        fi
+    fi
+
+    if [[ -f "$CONFIG_FILE" || -n "$PANEL_IP" ]]; then
+        LAST_SEEN_VERSION="$SCRIPT_VERSION"
+        save_config || true
+    fi
+
+    detect_pending_migrations
+    printf '\n'
+    if (( failed == 0 && ${#MIGRATION_ITEMS[@]} == 0 )); then
+        msg_ok "All pending system configuration updates applied successfully (v${SCRIPT_VERSION})."
+        return 0
+    elif (( failed == 0 )); then
+        msg_warn "Applied updates, but ${#MIGRATION_ITEMS[@]} item(s) still need attention (check 'quanteq status')."
+        return 0
+    else
+        msg_err "Completed with ${failed} error(s) (check ${LOG_FILE})."
+        return 1
+    fi
+}
+
+# prompt_pending_migrations [context: cli|menu|post-update]
+prompt_pending_migrations() {
+    local context="${1:-cli}"
+    detect_pending_migrations
+
+    if (( ${#MIGRATION_ITEMS[@]} == 0 )); then
+        if [[ "$context" == "post-update" ]]; then
+            msg_ok "System configurations are already up to date with v${SCRIPT_VERSION}."
+        else
+            msg_section "System Config Sync (v${SCRIPT_VERSION})"
+            msg_ok "All system configurations are already up to date — nothing to migrate."
+        fi
+        if [[ -f "$CONFIG_FILE" && "$LAST_SEEN_VERSION" != "$SCRIPT_VERSION" ]]; then
+            LAST_SEEN_VERSION="$SCRIPT_VERSION"
+            save_config || true
+        fi
+        return 0
+    fi
+
+    msg_section "Pending System Config Updates (v${SCRIPT_VERSION})"
+    local item
+    for item in "${MIGRATION_ITEMS[@]}"; do
+        printf '  %s•%s %s\n' "$C_YELLOW" "$C_RESET" "$item"
+    done
+    printf '\n'
+
+    local -a actions=()
+    [[ "$MIGRATE_UFW" == true ]] && actions+=("UFW & ICMP")
+    [[ "$MIGRATE_SYSCTL" == true ]] && actions+=("Network Tuning / BBR / systemd")
+    [[ "$MIGRATE_DOCKER_LOGS" == true ]] && actions+=("Docker log rotation")
+    local actions_str
+    actions_str=$(IFS=', '; printf '%s' "${actions[*]}")
+    msg_info "Will update: ${actions_str} (running RemnaNode containers will NOT be restarted)"
+
+    if [[ "$AUTO_YES" == true ]]; then
+        apply_pending_migrations
+        return $?
+    fi
+
+    if ! has_tty; then
+        msg_warn "Non-interactive session — run '${SCRIPT_NAME} migrate --yes' to apply these updates."
+        return 0
+    fi
+
+    local ans=""
+    printf '\n'
+    read -rp " Apply these system config updates now? [Y/n]: " ans </dev/tty || return 0
+    ans="${ans//[[:space:]]/}"
+    if [[ "${ans,,}" != "n" && "${ans,,}" != "no" ]]; then
+        apply_pending_migrations
+        return $?
+    else
+        msg_info "Skipped for now. You can apply anytime via Main Menu -> 10 or '${SCRIPT_NAME} migrate'."
+        if [[ -f "$CONFIG_FILE" && "$LAST_SEEN_VERSION" != "$SCRIPT_VERSION" ]]; then
+            LAST_SEEN_VERSION="$SCRIPT_VERSION"
+            save_config || true
+        fi
+        return 0
+    fi
 }
 
 # ==============================================================================
@@ -2625,6 +2872,18 @@ show_detailed_status() {
     printf '  Resources     : RAM=%sMB | Conntrack=%s/%s | NTP synced=%s\n' "$ram" "$ct_cur" "$ct_max" "$ntp_sync"
     printf '  Log File      : %s (%s)\n' "$LOG_FILE" "$log_size"
 
+    detect_pending_migrations
+    if (( ${#MIGRATION_ITEMS[@]} == 0 )); then
+        printf '  Config Sync   : %sup to date%s (v%s)\n' "$C_GREEN" "$C_RESET" "$SCRIPT_VERSION"
+    else
+        printf '  Config Sync   : %s%d update(s) pending%s (run '\''%s migrate'\'' or Main Menu -> 10)\n' \
+            "$C_YELLOW" "${#MIGRATION_ITEMS[@]}" "$C_RESET" "$SCRIPT_NAME"
+        local m_item
+        for m_item in "${MIGRATION_ITEMS[@]}"; do
+            printf '                  %s•%s %s\n' "$C_YELLOW" "$C_RESET" "$m_item"
+        done
+    fi
+
     if command -v docker &>/dev/null && docker info &>/dev/null && docker compose version &>/dev/null && [[ -f "${REMNANODE_DIR}/docker-compose.yml" ]]; then
         printf '\n%s Containers (%s):%s\n' "$C_BOLD" "$REMNANODE_DIR" "$C_RESET"
         docker compose --project-directory "$REMNANODE_DIR" ps -a 2>/dev/null || true
@@ -2731,6 +2990,11 @@ update_script() {
         ln -sfn "$SCRIPT_PATH" "$BIN_LINK"
         msg_ok "${SCRIPT_NAME} is already up to date (v${new_ver})."
         release_temp "$tmp"
+        detect_pending_migrations
+        if (( ${#MIGRATION_ITEMS[@]} > 0 )); then
+            printf '\n'
+            prompt_pending_migrations "post-update" || true
+        fi
         return 0
     fi
 
@@ -2750,7 +3014,19 @@ update_script() {
         msg_info "Reloading session with updated script..."
         sleep 1
         cleanup_resources
-        exec "$BIN_LINK"
+        if grep -Fq -- '--post-update' "$SCRIPT_PATH" 2>/dev/null; then
+            exec "$BIN_LINK" --post-update
+        else
+            exec "$BIN_LINK"
+        fi
+    elif grep -Fq 'prompt_pending_migrations' "$SCRIPT_PATH" 2>/dev/null; then
+        msg_info "Checking system configurations against v${new_ver}..."
+        cleanup_resources
+        if [[ "$AUTO_YES" == true ]]; then
+            exec "$BIN_LINK" migrate --from-update --yes
+        else
+            exec "$BIN_LINK" migrate --from-update
+        fi
     fi
 }
 
@@ -2780,6 +3056,7 @@ print_header() {
     local context="${1:-sub}"
     [[ -t 1 ]] && clear
     check_remote_version
+    detect_pending_migrations
 
     local cc qdisc ram panel_color panel_text
     local NODE_COLOR="" NODE_TEXT="" WARP_COLOR="" WARP_TEXT=""
@@ -2806,7 +3083,9 @@ print_header() {
     print_status_row "WARP"  "$WARP_COLOR"  "$WARP_TEXT"  "RAM" "${ram} MB"
     printf ' %s%s%s\n' "$C_DIM" "$LINE_THIN" "$C_RESET"
 
+    local has_banner=false
     if [[ -n "$REMOTE_VERSION" ]] && version_gt "$REMOTE_VERSION" "$SCRIPT_VERSION"; then
+        has_banner=true
         if [[ "$context" == "main" ]]; then
             printf '  %s[!] Update available: v%s -> v%s (select 9 to update)%s\n' \
                 "$C_YELLOW" "$SCRIPT_VERSION" "$REMOTE_VERSION" "$C_RESET"
@@ -2814,6 +3093,20 @@ print_header() {
             printf '  %s[!] Update available: v%s -> v%s (Main Menu -> 9)%s\n' \
                 "$C_YELLOW" "$SCRIPT_VERSION" "$REMOTE_VERSION" "$C_RESET"
         fi
+    fi
+
+    if (( ${#MIGRATION_ITEMS[@]} > 0 )); then
+        has_banner=true
+        if [[ "$context" == "main" ]]; then
+            printf '  %s[!] System config updates pending (%d) — select 10 to review & apply%s\n' \
+                "$C_YELLOW" "${#MIGRATION_ITEMS[@]}" "$C_RESET"
+        else
+            printf '  %s[!] System config updates pending (%d) — Main Menu -> 10%s\n' \
+                "$C_YELLOW" "${#MIGRATION_ITEMS[@]}" "$C_RESET"
+        fi
+    fi
+
+    if [[ "$has_banner" == true ]]; then
         printf ' %s%s%s\n' "$C_DIM" "$LINE_THIN" "$C_RESET"
     fi
 }
@@ -3115,8 +3408,32 @@ menu_main() {
         exit 1
     fi
 
+    # Right after an update (or on first launch of a new version on an already-configured server),
+    # immediately show what changed in system configs and offer to apply the updates right away.
+    if [[ "$POST_UPDATE" == true ]]; then
+        POST_UPDATE=false
+        prompt_pending_migrations "post-update" || true
+        pause_prompt
+    elif [[ -f "$CONFIG_FILE" && "$LAST_SEEN_VERSION" != "$SCRIPT_VERSION" ]]; then
+        detect_pending_migrations
+        if (( ${#MIGRATION_ITEMS[@]} > 0 )); then
+            prompt_pending_migrations "post-update" || true
+            pause_prompt
+        else
+            LAST_SEEN_VERSION="$SCRIPT_VERSION"
+            save_config || true
+        fi
+    fi
+
     while true; do
         print_header "main"
+        local sync_badge
+        if (( ${#MIGRATION_ITEMS[@]} > 0 )); then
+            sync_badge="${C_YELLOW}(${#MIGRATION_ITEMS[@]} pending)${C_RESET}"
+        else
+            sync_badge="${C_GREEN}(up to date)${C_RESET}"
+        fi
+
         printf '\n %sSetup & Deployment%s\n' "$C_BOLD" "$C_RESET"
         printf '   %s1)%s Full Node Setup (Packages, UFW, BBR, WARP, RemnaNode)\n' "$C_CYAN" "$C_RESET"
         printf '   %s2)%s RemnaNode Management (Deploy / Start / Update / Logs)\n' "$C_CYAN" "$C_RESET"
@@ -3131,7 +3448,8 @@ menu_main() {
         printf '   %s7)%s System & Node Status (Full Diagnostics)\n' "$C_CYAN" "$C_RESET"
         printf '   %s8)%s View Script Logs (last 50 lines)\n' "$C_CYAN" "$C_RESET"
         printf '   %s9)%s Update Script (%s)\n' "$C_CYAN" "$C_RESET" "$SCRIPT_NAME"
-        printf '  %s10)%s Uninstall Script\n' "$C_CYAN" "$C_RESET"
+        printf '  %s10)%s Sync System Configs %s\n' "$C_CYAN" "$C_RESET" "$sync_badge"
+        printf '  %s11)%s Uninstall Script\n' "$C_CYAN" "$C_RESET"
 
         printf '\n   %s0)%s Exit  %s(Enter = refresh)%s\n\n' "$C_DIM" "$C_RESET" "$C_DIM" "$C_RESET"
 
@@ -3184,6 +3502,10 @@ menu_main() {
                 pause_prompt
                 ;;
             10)
+                prompt_pending_migrations "menu" || true
+                pause_prompt
+                ;;
+            11)
                 uninstall_script
                 ;;
             0|q|Q)
@@ -3213,14 +3535,21 @@ main() {
     detect_existing_state
 
     case "$ACTION" in
-        menu)   menu_main ;;
-        setup)  run_full_setup ;;
-        status) show_detailed_status ;;
-        logs)   attach_remnanode_logs ;;
-        xlogs)  show_xray_logs ;;
-        update) update_script ;;
-        remove) uninstall_script ;;
-        *)      usage; exit 1 ;;
+        menu)    menu_main ;;
+        setup)   run_full_setup ;;
+        status)  show_detailed_status ;;
+        logs)    attach_remnanode_logs ;;
+        xlogs)   show_xray_logs ;;
+        update)  update_script ;;
+        migrate)
+            if [[ "$POST_UPDATE" == true ]]; then
+                prompt_pending_migrations "post-update"
+            else
+                prompt_pending_migrations "cli"
+            fi
+            ;;
+        remove)  uninstall_script ;;
+        *)       usage; exit 1 ;;
     esac
 }
 
